@@ -281,6 +281,20 @@ export async function logSet(
   durationSeconds: number | null = null,
 ): Promise<LoggedSet> {
   const db = await getDb();
+  // Editing an already logged set: update the existing row instead of inserting a duplicate
+  const existing = exerciseId != null
+    ? await db.getFirstAsync<LoggedSet>(
+        'SELECT * FROM workout_logged_sets WHERE session_id = ? AND exercise_id = ? AND set_number = ? ORDER BY logged_at LIMIT 1',
+        sessionId, exerciseId, setNumber,
+      )
+    : null;
+  if (existing) {
+    await db.runAsync(
+      'UPDATE workout_logged_sets SET reps = ?, weight = ?, feeling = ?, duration_seconds = COALESCE(?, duration_seconds) WHERE id = ?',
+      reps, weight, feeling, durationSeconds, existing.id,
+    );
+    return { ...existing, reps, weight, feeling, duration_seconds: durationSeconds ?? existing.duration_seconds };
+  }
   const ls: LoggedSet = {
     id: uuid(), session_id: sessionId, exercise_id: exerciseId, exercise_name: exerciseName,
     set_number: setNumber, reps, weight, feeling, duration_seconds: durationSeconds,
