@@ -8,7 +8,9 @@ import { useTheme, Colors } from '../../context/ThemeContext';
 import { Icon } from '../../components/Icon';
 import { APP_VERSION, APP_BUILD } from '../../constants/version';
 import { useUserStats } from '../../hooks/useUserStats';
-import { BridgeConfig, BridgeHealth, checkBridge, isBridgeConfigured } from '../../services/claude';
+import {
+  BridgeConfig, BridgeHealth, checkBridge, isBridgeConfigured, isLocalBridge, LOCAL_BRIDGE_URL,
+} from '../../services/claude';
 
 export function SettingsScreen() {
   const { settings, setBridge, setModules } = useSettings();
@@ -88,7 +90,9 @@ export function SettingsScreen() {
             </View>
             <View style={s.apiInfo}>
               <Text style={s.apiName}>Claude по подписке</Text>
-              <Text style={s.apiDomain}>через Claude Code на компьютере</Text>
+              <Text style={s.apiDomain}>
+                {isLocalBridge(settings.bridge) ? 'через Claude Code на этом телефоне' : 'через Claude Code на компьютере'}
+              </Text>
             </View>
             {checking ? (
               <ActivityIndicator size="small" color={colors.text3} />
@@ -148,8 +152,18 @@ export function SettingsScreen() {
               </TouchableOpacity>
             </View>
             <Text style={s.inputHint}>
-              На Mac запусти: node scripts/claude-bridge.mjs — он покажет адрес и токен
+              Claude на этом телефоне: в Linux (omalauncher) запусти peakwise-bridge и нажми там
+              «Подключить Peakwise» — адрес и токен заполнятся сами.{'\n'}
+              На компьютере: npm run bridge — он покажет адрес и токен.
             </Text>
+            {!isLocalBridge({ url: bridgeUrl, token: '' }) && (
+              <TouchableOpacity
+                style={s.localBtn}
+                onPress={() => { setBridgeUrl(LOCAL_BRIDGE_URL); setSaved(false); }}
+              >
+                <Text style={s.localBtnText}>Мост на этом телефоне ({LOCAL_BRIDGE_URL})</Text>
+              </TouchableOpacity>
+            )}
           </View>
 
           {saved ? (
@@ -304,6 +318,11 @@ const makeStyles = (c: Colors) => StyleSheet.create({
     backgroundColor: c.inputBg, borderRadius: 10, borderWidth: 1, borderColor: c.border,
   },
   inputHint: { fontSize: 11, color: c.text4 },
+  localBtn: {
+    marginTop: 8, borderRadius: 10, paddingVertical: 10, paddingHorizontal: 12,
+    borderWidth: 1, borderColor: c.border, backgroundColor: c.accentSurface, alignItems: 'center',
+  },
+  localBtnText: { fontSize: 13, color: c.text, fontWeight: '600' },
   healthBox: { paddingHorizontal: 14, paddingVertical: 10, borderBottomWidth: 1, borderBottomColor: c.border },
   healthText: { fontSize: 12, fontWeight: '600' },
   saveBtn: {

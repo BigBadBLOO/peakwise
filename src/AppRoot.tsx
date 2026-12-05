@@ -7,6 +7,7 @@ import { ThemeProvider } from './context/ThemeContext';
 import { RootNavigator } from './navigation/RootNavigator';
 import { UpdateChecker } from './components/UpdateChecker';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { BridgeLinkHandler } from './components/BridgeLinkHandler';
 
 export function AppRoot() {
   return (
@@ -17,6 +18,7 @@ export function AppRoot() {
             <SettingsProvider>
               <NavigationContainer>
                 <UpdateChecker />
+                <BridgeLinkHandler />
                 <RootNavigator />
               </NavigationContainer>
             </SettingsProvider>

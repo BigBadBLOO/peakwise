@@ -1,9 +1,33 @@
 // Claude по подписке: запросы идут на мост scripts/claude-bridge.mjs,
-// который запускает Claude Code на компьютере пользователя.
+// который запускает Claude Code на компьютере пользователя или на этом же телефоне
+// (Linux в omalauncher / Termux, адрес http://127.0.0.1:8787).
 
 export interface BridgeConfig {
   url: string;
   token: string;
+}
+
+export const LOCAL_BRIDGE_URL = 'http://127.0.0.1:8787';
+
+export function isLocalBridge(bridge: BridgeConfig): boolean {
+  return /^(https?:\/\/)?(127\.0\.0\.1|localhost)(:|\/|$)/i.test(bridge.url.trim());
+}
+
+// peakwise://bridge?url=...&token=... — такую ссылку печатает мост, запущенный на телефоне.
+export function parseBridgeLink(link: string): BridgeConfig | null {
+  const m = /^peakwise:\/\/bridge\/?\?(.*)$/i.exec(link.trim());
+  if (!m) return null;
+  const params: Record<string, string> = {};
+  for (const pair of m[1].split('&')) {
+    const i = pair.indexOf('=');
+    if (i < 0) continue;
+    try {
+      params[decodeURIComponent(pair.slice(0, i))] = decodeURIComponent(pair.slice(i + 1).replace(/\+/g, ' '));
+    } catch {}
+  }
+  const url = (params.url ?? '').trim();
+  const token = (params.token ?? '').trim();
+  return url && token ? { url, token } : null;
 }
 
 export interface BridgeHealth {
@@ -43,7 +67,9 @@ async function request(bridge: BridgeConfig, path: string, init: RequestInit = {
     });
   } catch (e: any) {
     if (e?.name === 'AbortError') throw new Error('Мост не ответил вовремя');
-    throw new Error('Мост недоступен. Проверь, что Mac включён, bridge запущен и телефон в той же сети.');
+    throw new Error(isLocalBridge(bridge)
+      ? 'Мост на телефоне не запущен. Открой Linux в omalauncher и запусти peakwise-bridge — его окно должно оставаться открытым.'
+      : 'Мост недоступен. Проверь, что компьютер включён, bridge запущен и телефон в той же сети.');
   } finally {
     clearTimeout(timer);
   }

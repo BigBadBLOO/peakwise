@@ -4,6 +4,7 @@
 //
 //   node scripts/claude-bridge.mjs            # порт 8787
 //   PORT=9000 node scripts/claude-bridge.mjs
+//   HOST=127.0.0.1 node scripts/claude-bridge.mjs   # мост на самом телефоне (Linux в omalauncher, Termux)
 //
 // Токен доступа создаётся при первом запуске в ~/.config/peakwise/bridge-token
 // и печатается в консоль вместе с адресами — их нужно ввести в настройках приложения.
@@ -16,6 +17,9 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 
 const PORT = Number(process.env.PORT ?? 8787);
+// 0.0.0.0 — доступен из Wi-Fi (мост на компьютере); 127.0.0.1 — только с этого же устройства (мост на телефоне).
+const HOST = process.env.HOST ?? '0.0.0.0';
+const LOCAL = HOST === '127.0.0.1' || HOST === 'localhost';
 const CLAUDE = process.env.CLAUDE_BIN ?? 'claude';
 const TIMEOUT_MS = 10 * 60 * 1000;
 const MAX_BODY = 2 * 1024 * 1024;
@@ -95,7 +99,7 @@ async function health(probe) {
   let status = null;
   try { status = JSON.parse(auth.stdout); } catch {}
   if (!status?.loggedIn) {
-    return { ok: false, version, error: 'Claude Code не залогинен. Выполни на Mac: claude /login' };
+    return { ok: false, version, error: 'Claude Code не залогинен. Выполни там, где запущен мост: claude /login' };
   }
   const info = {
     version,
@@ -161,12 +165,23 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, '0.0.0.0', () => {
-  const addrs = Object.values(os.networkInterfaces()).flat()
-    .filter(a => a && a.family === 'IPv4' && !a.internal)
-    .map(a => `http://${a.address}:${PORT}`);
+server.listen(PORT, HOST, () => {
+  const addrs = LOCAL
+    ? [`http://127.0.0.1:${PORT}`]
+    : Object.values(os.networkInterfaces()).flat()
+      .filter(a => a && a.family === 'IPv4' && !a.internal)
+      .map(a => `http://${a.address}:${PORT}`);
   console.log('Peakwise Claude bridge запущен');
   console.log('Адреса для приложения:');
   for (const a of addrs) console.log('  ' + a);
   console.log(`Токен: ${TOKEN}`);
+  if (LOCAL) {
+    // Открыв эту ссылку на телефоне, Peakwise сам сохранит адрес и токен.
+    const link = `peakwise://bridge?url=${encodeURIComponent(addrs[0])}&token=${encodeURIComponent(TOKEN)}`;
+    console.log(`Ссылка подключения: ${link}`);
+    if (process.env.PEAKWISE_LINK_FILE) {
+      try { fs.writeFileSync(process.env.PEAKWISE_LINK_FILE, link + '\n', { mode: 0o600 }); } catch {}
+    }
+  }
+  console.log('Окно не закрывай, пока пользуешься ИИ в приложении. Остановить: Ctrl+C');
 });
