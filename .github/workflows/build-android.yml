@@ -3,6 +3,12 @@ name: Build & Release Android APK
 on:
   push:
     branches: [main]
+    # Изменения, которые не попадают в APK, сборку не запускают
+    paths-ignore:
+      - '**.md'
+      - 'scripts/**'
+      - '.idea/**'
+      - '.claude/**'
   workflow_dispatch:
 
 permissions:
@@ -50,17 +56,21 @@ jobs:
 
       # Cache android/ keyed by native deps.
       # Cache hit  → prebuild without --clean → preserves .cxx/ NDK objects → no C++ recompile
-      # Cache miss → prebuild --clean → full rebuild → saves android/ for next run
+      # Cache miss → prebuild --clean → full rebuild
+      # Ключ с номером запуска: кэш сохраняется после каждой сборки, а не только после первой,
+      # restore-keys берёт самый свежий для тех же зависимостей.
       - name: Restore android cache
         id: android-cache
         uses: actions/cache@v4
         with:
           path: android/
-          key: android-${{ hashFiles('package-lock.json') }}
+          key: android-${{ hashFiles('package-lock.json') }}-${{ github.run_number }}
+          restore-keys: android-${{ hashFiles('package-lock.json') }}-
 
       - name: Expo prebuild
         run: |
-          if [ "${{ steps.android-cache.outputs.cache-hit }}" = "true" ]; then
+          # cache-hit=true только при точном совпадении ключа, поэтому смотрим, восстановилось ли что-то
+          if [ -d android/app ]; then
             npx expo prebuild --platform android
           else
             npx expo prebuild --platform android --clean
@@ -68,28 +78,25 @@ jobs:
         env:
           EXPO_NO_DOTENV: 1
 
-      # arm64-v8a only:
-      #   APK size:         250 MB → ~80 MB  (llama.rn ships 4 ABI .so files)
-      #   NDK compile time: -75%             (only 1 of 4 ABIs compiled)
+      # Только arm64-v8a: abiFilters — что попадёт в APK,
+      # reactNativeArchitectures (в сборке ниже) — под что вообще компилируется C++.
       - name: Apply arm64-v8a ABI filter
         run: |
-          echo 'android { defaultConfig { ndk { abiFilters "arm64-v8a" } } }' \
-            >> android/app/build.gradle
+          grep -q 'abiFilters "arm64-v8a"' android/app/build.gradle || \
+            echo 'android { defaultConfig { ndk { abiFilters "arm64-v8a" } } }' >> android/app/build.gradle
 
-      - name: Cache Gradle
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: gradle-${{ hashFiles('android/**/*.gradle*', 'android/**/gradle-wrapper.properties') }}
-          restore-keys: gradle-
+      # Кэш Gradle (зависимости, wrapper, build cache) — сохраняется после сборок в main
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
 
       - name: Make gradlew executable
         run: chmod +x android/gradlew
 
       - name: Build release APK
-        run: cd android && ./gradlew assembleRelease --build-cache
+        run: |
+          cd android && ./gradlew assembleRelease \
+            --build-cache --parallel \
+            -PreactNativeArchitectures=arm64-v8a
 
       - name: Rename APK
         run: |
