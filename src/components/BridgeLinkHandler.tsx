@@ -15,7 +15,7 @@ export function BridgeLinkHandler() {
   useEffect(() => {
     if (!isLoaded) return;
 
-    const handle = async (link: string | null) => {
+    const handle = async (link?: string | null) => {
       if (!link) return;
       const bridge = parseBridgeLink(link);
       if (!bridge) return;

@@ -39,7 +39,7 @@ export function ProgramCoachScreen({ navigation, route }: Props) {
   const { settings } = useSettings();
   const insets = useSafeAreaInsets();
   const headerHeight = useHeaderHeight();
-  const scrollRef = useRef<ScrollView>(null);
+  const scrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
 
   const [turns, setTurns] = useState<Turn[]>(
     mode === 'create'

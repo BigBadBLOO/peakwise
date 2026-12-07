@@ -177,7 +177,7 @@ function ProgramsListScreen({ navigation }: any) {
             </View>
             <Text style={s.resumeAction}>Продолжить</Text>
           </TouchableOpacity>
-        ) : null}
+        ) : undefined}
         ListEmptyComponent={
           <View style={s.empty}>
             <Icon name="dumbbell" size={40} color={colors.text4} strokeWidth={1.5} />
