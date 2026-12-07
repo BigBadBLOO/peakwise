@@ -165,7 +165,7 @@ export function TechniqueScreen({ route }: Props) {
             <>
               <ActivityIndicator color="#fff" size="small" />
               <Text style={s.uploadBtnText}>
-                {extracting.total > 1 ? `Нарезаю кадры ${extracting.done}/${extracting.total}` : 'Проверяю мост…'}
+                {extracting.total > 1 ? `Нарезаю кадры ${extracting.done}/${extracting.total}` : 'Готовлю видео…'}
               </Text>
             </>
           ) : (

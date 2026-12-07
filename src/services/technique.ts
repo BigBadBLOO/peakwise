@@ -7,7 +7,7 @@ import * as FileSystem from 'expo-file-system/legacy';
 import * as ImagePicker from 'expo-image-picker';
 import * as VideoThumbnails from 'expo-video-thumbnails';
 import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
-import { BridgeConfig, CancelledError, claudeVision, ensureBridgeFeature, VisionImage } from './claude';
+import { BridgeConfig, CancelledError, claudeVision, VisionImage } from './claude';
 import { getExerciseHistory, FEELING_LABELS } from '../db/workout';
 import {
   TechniqueAnalysis, TechniqueIssue, TechniqueResult,
@@ -145,9 +145,6 @@ export async function startAnalysis(
   onProgress?: (done: number, total: number) => void,
   cancel?: AbortSignal,
 ): Promise<string | null> {
-  // Проверяем мост до нарезки — иначе ошибка про старый мост всплывёт только в конце
-  await ensureBridgeFeature(bridge, 'vision');
-  if (cancel?.aborted) return null;
   const id = newAnalysisId();
   const dir = `${ROOT_DIR}${id}/`;
   let frames: { uris: string[]; times: number[] };

@@ -106,13 +106,6 @@ export async function claudeChat(
 export const OUTDATED_BRIDGE =
   'Мост устарел и не умеет разбирать видео. Обнови скрипт моста (git pull) и перезапусти его.';
 
-// Проверка, что мост доступен и поддерживает нужную функцию (старые версии не отдают features).
-export async function ensureBridgeFeature(bridge: BridgeConfig, feature: string): Promise<void> {
-  const h = await request(bridge, '/health', {}, 60 * 1000);
-  if (!h?.ok) throw new Error(h?.error ?? 'Мост не готов');
-  if (!Array.isArray(h.features) || !h.features.includes(feature)) throw new Error(OUTDATED_BRIDGE);
-}
-
 export interface VisionImage {
   label: string;      // подпись перед картинкой, например «Кадр 3 — 1.4 с»
   base64: string;     // JPEG
