@@ -47,7 +47,7 @@ export default function App() {
 
   useEffect(() => {
     const check = () => {
-      const err = (global as any).__fatalError;
+      const err = (globalThis as any).__fatalError;
       if (err) setFatalError(err);
     };
     check();
