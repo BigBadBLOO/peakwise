@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   View, Text, TouchableOpacity, StyleSheet, FlatList,
   Alert, Modal, TextInput, ActivityIndicator,
@@ -11,12 +11,14 @@ import { useTheme, Colors } from '../../context/ThemeContext';
 import { Icon } from '../../components/Icon';
 import {
   Program, getPrograms, createProgram, deleteProgram, getProgramStats,
+  WorkoutSession, getActiveSession,
 } from '../../db/workout';
 import { ProgramScreen } from './ProgramScreen';
 import { DayScreen } from './DayScreen';
 import { ActiveWorkoutScreen } from './ActiveWorkoutScreen';
 import { ExerciseHistoryScreen } from './ExerciseHistoryScreen';
 import { ProgramCoachScreen } from './ProgramCoachScreen';
+import { TechniqueScreen } from './TechniqueScreen';
 
 export type WorkoutParamList = {
   Programs: undefined;
@@ -25,7 +27,11 @@ export type WorkoutParamList = {
   ActiveWorkout: { sessionId: string; dayId: string; dayName: string; programId: string };
   ProgramCoach: { programId?: string; programName?: string } | undefined;
   ExerciseHistory: { exerciseName: string };
+  Technique: { exerciseName: string };
 };
+
+// Авто-возврат в незавершённую тренировку делаем один раз за запуск приложения
+let resumeHandled = false;
 
 const Stack = createNativeStackNavigator<WorkoutParamList>();
 
@@ -65,6 +71,11 @@ export function WorkoutScreen() {
         component={ExerciseHistoryScreen}
         options={({ route }) => ({ title: (route.params as any).exerciseName })}
       />
+      <Stack.Screen
+        name="Technique"
+        component={TechniqueScreen}
+        options={({ route }) => ({ title: `Техника · ${(route.params as any).exerciseName}` })}
+      />
     </Stack.Navigator>
   );
 }
@@ -80,20 +91,32 @@ function ProgramsListScreen({ navigation }: any) {
   const [modalVisible, setModalVisible] = useState(false);
   const [newName, setNewName] = useState('');
   const [newDesc, setNewDesc] = useState('');
+  const [active, setActive] = useState<WorkoutSession | null>(null);
+  const loadedOnce = useRef(false);
+
+  const resume = useCallback((session: WorkoutSession) => {
+    navigation.navigate('ActiveWorkout', {
+      sessionId: session.id, dayId: session.day_id!, dayName: session.day_name, programId: session.program_id ?? '',
+    });
+  }, [navigation]);
 
   const load = useCallback(async () => {
-    setLoading(true);
+    if (!loadedOnce.current) setLoading(true);
     try {
+      const activeSession = await getActiveSession();
+      setActive(activeSession);
+      if (activeSession && !resumeHandled) resume(activeSession);
+      resumeHandled = true;
       const list = await getPrograms();
       setPrograms(list);
       const sm: typeof statsMap = {};
       await Promise.all(list.map(async p => { sm[p.id] = await getProgramStats(p.id); }));
       setStatsMap(sm);
     } finally {
+      loadedOnce.current = true;
       setLoading(false);
     }
-  }, []);
-
+  }, [resume]);
 
   useEffect(() => {
     load();
@@ -143,6 +166,18 @@ function ProgramsListScreen({ navigation }: any) {
         data={programs}
         keyExtractor={p => p.id}
         contentContainerStyle={s.list}
+        ListHeaderComponent={active ? (
+          <TouchableOpacity style={s.resumeCard} onPress={() => resume(active)} activeOpacity={0.85}>
+            <View style={s.resumeIcon}>
+              <Icon name="play" size={16} color="#fff" />
+            </View>
+            <View style={{ flex: 1 }}>
+              <Text style={s.resumeTitle}>Тренировка не завершена</Text>
+              <Text style={s.resumeSub}>{active.day_name} · начата в {formatTime(active.started_at)}</Text>
+            </View>
+            <Text style={s.resumeAction}>Продолжить</Text>
+          </TouchableOpacity>
+        ) : null}
         ListEmptyComponent={
           <View style={s.empty}>
             <Icon name="dumbbell" size={40} color={colors.text4} strokeWidth={1.5} />
@@ -237,6 +272,10 @@ function ProgramsListScreen({ navigation }: any) {
   );
 }
 
+function formatTime(ts: number): string {
+  return new Date(ts).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+}
+
 function formatDate(dateStr: string): string {
   const d = new Date(dateStr);
   return d.toLocaleDateString('ru-RU', { day: 'numeric', month: 'short' });
@@ -255,6 +294,18 @@ const makeStyles = (c: Colors) => StyleSheet.create({
     alignItems: 'center', justifyContent: 'center',
   },
   list: { padding: 16, paddingBottom: 100 },
+  resumeCard: {
+    flexDirection: 'row', alignItems: 'center', gap: 12,
+    backgroundColor: c.mintSoft, borderRadius: 16, padding: 14, marginBottom: 12,
+    borderWidth: 1.5, borderColor: c.mint,
+  },
+  resumeIcon: {
+    width: 36, height: 36, borderRadius: 10, backgroundColor: c.mint,
+    alignItems: 'center', justifyContent: 'center',
+  },
+  resumeTitle: { fontSize: 15, fontWeight: '800', color: c.text },
+  resumeSub: { fontSize: 12, color: c.text3, marginTop: 2 },
+  resumeAction: { fontSize: 14, fontWeight: '800', color: c.mint },
   empty: { alignItems: 'center', paddingTop: 80, gap: 10 },
   emptyText: { fontSize: 18, fontWeight: '700', color: c.text },
   emptyHint: { fontSize: 14, color: c.text4, textAlign: 'center' },

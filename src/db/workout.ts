@@ -239,17 +239,55 @@ export async function createSession(
   return s;
 }
 
-export async function finishSession(id: string, durationSeconds: number): Promise<void> {
+export async function finishSession(id: string, durationSeconds: number, finishedAt = Date.now()): Promise<void> {
   const db = await getDb();
   await db.runAsync(
     'UPDATE workout_sessions SET finished_at = ?, duration_seconds = ? WHERE id = ?',
-    Date.now(), durationSeconds, id,
+    finishedAt, durationSeconds, id,
   );
 }
 
 export async function deleteSession(id: string): Promise<void> {
   const db = await getDb();
   await db.runAsync('DELETE FROM workout_sessions WHERE id = ?', id);
+}
+
+export async function getSession(id: string): Promise<WorkoutSession | null> {
+  const db = await getDb();
+  return db.getFirstAsync<WorkoutSession>('SELECT * FROM workout_sessions WHERE id = ?', id);
+}
+
+// Незавершённая тренировка, которую можно продолжить (Android выгружает приложение из памяти
+// в фоне — всё, что нужно для восстановления, должно жить в БД).
+export const ACTIVE_SESSION_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+export async function getActiveSession(): Promise<WorkoutSession | null> {
+  const db = await getDb();
+  return db.getFirstAsync<WorkoutSession>(
+    `SELECT * FROM workout_sessions
+     WHERE finished_at IS NULL AND day_id IS NOT NULL AND started_at > ?
+     ORDER BY started_at DESC LIMIT 1`,
+    Date.now() - ACTIVE_SESSION_MAX_AGE_MS,
+  );
+}
+
+// Закрыть брошенную тренировку перед стартом новой: пустую удалить,
+// с подходами — завершить по времени последнего подхода, чтобы данные не потерялись.
+export async function closeAbandonedSession(id: string): Promise<void> {
+  const db = await getDb();
+  const row = await db.getFirstAsync<{ n: number; last: number | null; started_at: number }>(
+    `SELECT COUNT(l.id) as n, MAX(l.logged_at) as last, s.started_at as started_at
+     FROM workout_sessions s LEFT JOIN workout_logged_sets l ON l.session_id = s.id
+     WHERE s.id = ? GROUP BY s.id`,
+    id,
+  );
+  if (!row) return;
+  if (!row.n) {
+    await deleteSession(id);
+    return;
+  }
+  const end = row.last ?? row.started_at;
+  await finishSession(id, Math.max(0, Math.round((end - row.started_at) / 1000)), end);
 }
 
 export async function getSessionsByDay(dayId: string, limit = 20): Promise<WorkoutSession[]> {

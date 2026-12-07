@@ -41,6 +41,14 @@
             "usesCleartextTraffic": true
           }
         }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Peakwise нужен доступ к видео, чтобы разобрать технику выполнения упражнения",
+          "cameraPermission": false,
+          "microphonePermission": false
+        }
       ]
     ]
   }

@@ -11,7 +11,7 @@ type IconName =
   | 'lightning' | 'link' | 'compose'
   | 'dumbbell' | 'stopwatch' | 'pause' | 'lap' | 'chart-bar' | 'calendar'
   | 'habits' | 'archive'
-  | 'upload' | 'download';
+  | 'upload' | 'download' | 'video' | 'alert';
 
 interface IconProps {
   name: IconName;
@@ -69,6 +69,8 @@ const MAP: Record<IconName, string> = {
   archive:        'archive',
   upload:         'upload',
   download:       'download',
+  video:          'video',
+  alert:          'alert-triangle',
 };
 
 export function Icon({ name, size = 22, color = '#ffffff', strokeWidth: _sw }: IconProps) {

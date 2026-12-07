@@ -91,6 +91,26 @@ export async function claudeChat(
   return String(data.text ?? '');
 }
 
+export interface VisionImage {
+  label: string;      // подпись перед картинкой, например «Кадр 3 — 1.4 с»
+  base64: string;     // JPEG
+}
+
+// Запрос с картинками: мост передаёт их в Claude Code через stream-json.
+export async function claudeVision(
+  bridge: BridgeConfig,
+  prompt: string,
+  images: VisionImage[],
+  systemPrompt?: string,
+  model: 'haiku' | 'sonnet' | 'opus' = 'opus',
+): Promise<string> {
+  const data = await request(bridge, '/vision', {
+    method: 'POST',
+    body: JSON.stringify({ system: systemPrompt, prompt, model, images }),
+  }, 10 * 60 * 1000);
+  return String(data.text ?? '');
+}
+
 export interface ChatMessage {
   role: 'user' | 'assistant';
   content: string;

@@ -123,6 +123,27 @@ async function init(): Promise<SQLite.SQLiteDatabase> {
     );
   `);
 
+  // Разборы техники по видео подхода. Привязаны к названию упражнения (как и история подходов),
+  // чтобы история переживала пересоздание программы.
+  await database.execAsync(`
+    CREATE TABLE IF NOT EXISTS workout_technique_analyses (
+      id TEXT PRIMARY KEY,
+      exercise_name TEXT NOT NULL,
+      session_id TEXT DEFAULT NULL,
+      created_at INTEGER NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      note TEXT DEFAULT '',
+      frames_dir TEXT DEFAULT NULL,
+      frame_times TEXT DEFAULT NULL,
+      thumb_uri TEXT DEFAULT NULL,
+      result TEXT DEFAULT NULL,
+      error TEXT DEFAULT NULL
+    );
+  `);
+  await database.execAsync(
+    'CREATE INDEX IF NOT EXISTS idx_technique_exercise ON workout_technique_analyses (exercise_name, created_at);',
+  );
+
   await database.execAsync(`
     CREATE TABLE IF NOT EXISTS essay_sessions (
       id TEXT PRIMARY KEY,

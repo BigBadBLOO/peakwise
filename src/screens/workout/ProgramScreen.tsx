@@ -10,6 +10,7 @@ import { Icon } from '../../components/Icon';
 import {
   WorkoutDay, Exercise, getDays, createDay, deleteDay, reorderDays,
   getExercises, createSession, exportProgramData, updateProgramPlan, ImportProgram,
+  getActiveSession, closeAbandonedSession,
 } from '../../db/workout';
 
 const WEEKDAYS = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'];
@@ -130,8 +131,29 @@ export function ProgramScreen({ navigation, route }: Props) {
   };
 
   const startWorkout = async (day: WorkoutDay) => {
-    const session = await createSession(route.params.programId, day.id, day.name);
-    navigation.navigate('ActiveWorkout', { sessionId: session.id, dayId: day.id, dayName: day.name, programId });
+    const begin = async () => {
+      const session = await createSession(route.params.programId, day.id, day.name);
+      navigation.navigate('ActiveWorkout', { sessionId: session.id, dayId: day.id, dayName: day.name, programId });
+    };
+    const active = await getActiveSession();
+    if (!active) return begin();
+    Alert.alert(
+      'Есть незавершённая тренировка',
+      `«${active.day_name}» ещё не завершена. Продолжить её или начать новую? Записанные подходы сохранятся в истории.`,
+      [
+        { text: 'Отмена', style: 'cancel' },
+        {
+          text: 'Начать новую',
+          onPress: async () => { await closeAbandonedSession(active.id); await begin(); },
+        },
+        {
+          text: 'Продолжить',
+          onPress: () => navigation.navigate('ActiveWorkout', {
+            sessionId: active.id, dayId: active.day_id!, dayName: active.day_name, programId: active.program_id ?? programId,
+          }),
+        },
+      ],
+    );
   };
 
   return (

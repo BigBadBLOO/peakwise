@@ -168,6 +168,9 @@ export function DayScreen({ navigation, route }: Props) {
                   <TouchableOpacity style={s.editBtn} onPress={() => navigation.navigate('ExerciseHistory', { exerciseName: ex.name })}>
                     <Icon name="chart-bar" size={15} color={colors.accent} />
                   </TouchableOpacity>
+                  <TouchableOpacity style={s.editBtn} onPress={() => navigation.navigate('Technique', { exerciseName: ex.name })}>
+                    <Icon name="video" size={15} color={colors.mint} />
+                  </TouchableOpacity>
                   <TouchableOpacity style={s.editBtn} onPress={() => openEditExercise(ex)}>
                     <Icon name="edit" size={15} color={colors.text3} />
                   </TouchableOpacity>

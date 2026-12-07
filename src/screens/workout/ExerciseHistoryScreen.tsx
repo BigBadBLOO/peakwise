@@ -17,10 +17,11 @@ const INTERVALS: { key: Interval; label: string; days: number }[] = [
 const PAGE_SIZE = 10;
 
 interface Props {
+  navigation: any;
   route: { params: { exerciseName: string } };
 }
 
-export function ExerciseHistoryScreen({ route }: Props) {
+export function ExerciseHistoryScreen({ navigation, route }: Props) {
   const { exerciseName } = route.params;
   const { colors } = useTheme();
   const s = useMemo(() => makeStyles(colors), [colors]);
@@ -36,6 +37,23 @@ export function ExerciseHistoryScreen({ route }: Props) {
       .catch(() => setLoading(false));
   }, [exerciseName]);
 
+  const techniqueCard = (
+    <TouchableOpacity
+      style={s.techCard}
+      onPress={() => navigation.navigate('Technique', { exerciseName })}
+      activeOpacity={0.85}
+    >
+      <View style={s.techIcon}>
+        <Icon name="video" size={18} color="#fff" />
+      </View>
+      <View style={{ flex: 1 }}>
+        <Text style={s.techTitle}>Разбор техники по видео</Text>
+        <Text style={s.techSub}>Загрузи видео подхода — тренер найдёт ошибки и проверит, исправлены ли прошлые</Text>
+      </View>
+      <Icon name="chevron-right" size={18} color={colors.mint} />
+    </TouchableOpacity>
+  );
+
   if (loading) {
     return <View style={s.center}><ActivityIndicator color={colors.accent} size="large" /></View>;
   }
@@ -43,6 +61,7 @@ export function ExerciseHistoryScreen({ route }: Props) {
   if (allHistory.length === 0) {
     return (
       <SafeAreaView style={s.container} edges={['bottom']}>
+        <View style={s.content}>{techniqueCard}</View>
         <View style={s.empty}>
           <Icon name="chart-bar" size={40} color={colors.text4} />
           <Text style={s.emptyText}>Нет истории</Text>
@@ -75,6 +94,7 @@ export function ExerciseHistoryScreen({ route }: Props) {
   return (
     <SafeAreaView style={s.container} edges={['bottom']}>
       <ScrollView contentContainerStyle={s.content}>
+        {techniqueCard}
 
         {/* Summary cards */}
         <View style={s.summaryRow}>
@@ -227,6 +247,18 @@ const makeStyles = (c: Colors) => StyleSheet.create({
   empty: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 10, paddingTop: 80 },
   emptyText: { fontSize: 18, fontWeight: '700', color: c.text },
   emptyHint: { fontSize: 14, color: c.text4 },
+
+  techCard: {
+    flexDirection: 'row', alignItems: 'center', gap: 12,
+    backgroundColor: c.mintSoft, borderRadius: 14, padding: 14, marginBottom: 16,
+    borderWidth: 1, borderColor: c.mint + '55',
+  },
+  techIcon: {
+    width: 36, height: 36, borderRadius: 10, backgroundColor: c.mint,
+    alignItems: 'center', justifyContent: 'center',
+  },
+  techTitle: { fontSize: 15, fontWeight: '800', color: c.text },
+  techSub: { fontSize: 12, color: c.text3, marginTop: 2 },
 
   summaryRow: { flexDirection: 'row', gap: 10, marginBottom: 20 },
   summaryCard: {

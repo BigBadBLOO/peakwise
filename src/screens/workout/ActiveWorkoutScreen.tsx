@@ -4,12 +4,13 @@ import {
   KeyboardAvoidingView, Platform,
 } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useTheme, Colors } from '../../context/ThemeContext';
 import { Icon } from '../../components/Icon';
 import {
   Exercise, PlannedSet, LoggedSet,
   getExercises, getPlannedSets, logSet, getSessionLogs,
-  finishSession, deleteSession, getSessionStats, SessionStats, upsertPlannedSet,
+  finishSession, deleteSession, getSessionStats, SessionStats, upsertPlannedSet, getSession,
 } from '../../db/workout';
 import { addXp } from '../../db/stats';
 
@@ -25,6 +26,29 @@ interface ExerciseWithSets extends Exercise {
 interface Props {
   navigation: any;
   route: { params: { sessionId: string; dayId: string; dayName: string; programId: string } };
+}
+
+// Состояние экрана, которого нет в БД (секундомеры, отдых, открытый подход).
+// Хранится по sessionId, чтобы пережить выгрузку приложения из памяти.
+const uiStateKey = (sessionId: string) => `workout:active-ui:${sessionId}`;
+
+interface SetEdit {
+  exerciseId: string;
+  exerciseName: string;
+  setNumber: number;
+  target: PlannedSet | null;
+  reps: string;
+  weight: string;
+  feeling: number;
+  swSeconds: number;
+}
+
+interface PersistedUi {
+  swStates: Record<string, SwState>;
+  restStartAt: number | null;
+  restDuration: number;
+  restTimerEnabled: boolean;
+  setEdit: SetEdit | null;
 }
 
 // ── Stopwatch state per exercise ────────────────────────────────────────────
@@ -48,8 +72,9 @@ export function ActiveWorkoutScreen({ navigation, route }: Props) {
   const [tick, setTick] = useState(0);
   const tickRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
-  // Global workout timer
+  // Global workout timer — от started_at сессии, а не от монтирования экрана
   const workoutStartRef = useRef(Date.now());
+  const [uiRestored, setUiRestored] = useState(false);
 
   // Per-exercise stopwatches
   const [swStates, setSwStates] = useState<Record<string, SwState>>({});
@@ -60,21 +85,41 @@ export function ActiveWorkoutScreen({ navigation, route }: Props) {
   const [restTimerEnabled, setRestTimerEnabled] = useState(true);
 
   // Set logging modal
-  interface SetEdit {
-    exerciseId: string;
-    exerciseName: string;
-    setNumber: number;
-    target: PlannedSet | null;
-    reps: string;
-    weight: string;
-    feeling: number;
-    swSeconds: number;
-  }
   const [setEdit, setSetEdit] = useState<SetEdit | null>(null);
 
   // Session complete
   const [sessionDone, setSessionDone] = useState(false);
   const [doneStats, setDoneStats] = useState<SessionStats | null>(null);
+
+  // Restore start time and UI state after the app was killed in background
+  useEffect(() => {
+    (async () => {
+      try {
+        const session = await getSession(sessionId);
+        if (session) workoutStartRef.current = session.started_at;
+        const raw = await AsyncStorage.getItem(uiStateKey(sessionId));
+        if (raw) {
+          const ui: PersistedUi = JSON.parse(raw);
+          setSwStates(ui.swStates ?? {});
+          setRestDuration(ui.restDuration ?? 90);
+          setRestTimerEnabled(ui.restTimerEnabled ?? true);
+          const restLeft = ui.restStartAt != null
+            ? (ui.restDuration ?? 90) - (Date.now() - ui.restStartAt) / 1000
+            : 0;
+          setRestStartAt(restLeft > 0 ? ui.restStartAt : null);
+          setSetEdit(ui.setEdit ?? null);
+        }
+      } catch {}
+      setUiRestored(true);
+    })();
+  }, [sessionId]);
+
+  // Persist UI state on every change (cheap: a small JSON blob)
+  useEffect(() => {
+    if (!uiRestored || sessionDone) return;
+    const ui: PersistedUi = { swStates, restStartAt, restDuration, restTimerEnabled, setEdit };
+    AsyncStorage.setItem(uiStateKey(sessionId), JSON.stringify(ui)).catch(() => {});
+  }, [uiRestored, sessionDone, sessionId, swStates, restStartAt, restDuration, restTimerEnabled, setEdit]);
 
   // Load exercises
   useEffect(() => {
@@ -229,6 +274,7 @@ export function ActiveWorkoutScreen({ navigation, route }: Props) {
         onPress: async () => {
           const durationSecs = globalElapsed;
           await finishSession(sessionId, durationSecs);
+          await AsyncStorage.removeItem(uiStateKey(sessionId)).catch(() => {});
 
           // Sync logged sets back to the program plan so next session has updated weights/reps
           const allLogs = await getSessionLogs(sessionId);
@@ -254,6 +300,7 @@ export function ActiveWorkoutScreen({ navigation, route }: Props) {
         text: 'Отменить тренировку', style: 'destructive',
         onPress: async () => {
           await deleteSession(sessionId);
+          await AsyncStorage.removeItem(uiStateKey(sessionId)).catch(() => {});
           navigation.goBack();
         },
       },

@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
 import { useSettings } from '../context/SettingsContext';
 import { useTheme } from '../context/ThemeContext';
@@ -8,6 +8,7 @@ import { FlashcardsScreen } from '../screens/flashcards/FlashcardsScreen';
 import { WorkoutScreen } from '../screens/workout/WorkoutScreen';
 import { HabitsScreen } from '../screens/habits/HabitsScreen';
 import { SettingsScreen } from '../screens/settings/SettingsScreen';
+import { getActiveSession } from '../db/workout';
 
 const Tab = createBottomTabNavigator();
 
@@ -28,14 +29,25 @@ const MODULE_ICONS: Record<string, 'essay' | 'cards' | 'settings' | 'dumbbell' |
 export function TabNavigator() {
   const { settings, isLoaded } = useSettings();
   const { colors } = useTheme();
+  // Если приложение выгрузили посреди тренировки — открываемся сразу на ней
+  const [hasActiveWorkout, setHasActiveWorkout] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    getActiveSession()
+      .then(s => setHasActiveWorkout(!!s))
+      .catch(() => setHasActiveWorkout(false));
+  }, []);
 
   const orderedModules = [...settings.modules]
     .filter(m => m.enabled)
     .sort((a, b) => a.order - b.order);
 
-  const initialRoute = orderedModules.find(m => !!MODULE_SCREENS[m.id])?.id ?? 'settings';
+  const workoutEnabled = orderedModules.some(m => m.id === 'workout');
+  const initialRoute = hasActiveWorkout && workoutEnabled
+    ? 'workout'
+    : orderedModules.find(m => !!MODULE_SCREENS[m.id])?.id ?? 'settings';
 
-  if (!isLoaded) return null;
+  if (!isLoaded || hasActiveWorkout === null) return null;
 
   return (
     <Tab.Navigator

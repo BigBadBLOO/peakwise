@@ -23,6 +23,8 @@ const LOCAL = HOST === '127.0.0.1' || HOST === 'localhost';
 const CLAUDE = process.env.CLAUDE_BIN ?? 'claude';
 const TIMEOUT_MS = 10 * 60 * 1000;
 const MAX_BODY = 2 * 1024 * 1024;
+const MAX_VISION_BODY = 60 * 1024 * 1024; // кадры видео в base64
+const MAX_IMAGES = 40;
 
 const tokenFile = path.join(os.homedir(), '.config', 'peakwise', 'bridge-token');
 
@@ -65,10 +67,13 @@ function run(args, input) {
 
 // Как в amanu: CLI работает как текстовое дополнение, а не агент —
 // без инструментов, хуков, MCP, скиллов и истории сессий.
-function claudeArgs(system, model) {
+function claudeArgs(system, model, { streamInput = false } = {}) {
   const args = [
     '--print',
-    '--output-format', 'json',
+    ...(streamInput
+      // Картинки в CLI можно передать только сообщением в формате stream-json
+      ? ['--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose']
+      : ['--output-format', 'json']),
     '--tools', '',
     '--setting-sources', '',
     '--mcp-config', '{"mcpServers":{}}',
@@ -87,6 +92,26 @@ async function complete(system, prompt, model) {
   try { data = JSON.parse(stdout); } catch {}
   if (data && !data.is_error && code === 0) return { text: String(data.result ?? '') };
   const msg = (data?.result || stderr || stdout || `claude завершился с кодом ${code}`).trim();
+  return { error: msg.slice(0, 500) };
+}
+
+async function completeVision(system, prompt, images, model) {
+  const content = [];
+  for (const img of images) {
+    if (img.label) content.push({ type: 'text', text: String(img.label) });
+    content.push({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: String(img.base64) } });
+  }
+  content.push({ type: 'text', text: prompt });
+  const message = JSON.stringify({ type: 'user', message: { role: 'user', content } }) + '\n';
+
+  const { code, stdout, stderr } = await run(claudeArgs(system, model, { streamInput: true }), message);
+  let data = null;
+  for (const line of stdout.split('\n')) {
+    if (!line.includes('"type":"result"')) continue;
+    try { data = JSON.parse(line); } catch {}
+  }
+  if (data && !data.is_error && code === 0) return { text: String(data.result ?? '') };
+  const msg = (data?.result || stderr || `claude завершился с кодом ${code}`).trim();
   return { error: msg.slice(0, 500) };
 }
 
@@ -121,13 +146,13 @@ function send(res, status, body) {
   res.end(JSON.stringify(body));
 }
 
-function readBody(req) {
+function readBody(req, limit = MAX_BODY) {
   return new Promise((resolve, reject) => {
     let size = 0;
     const chunks = [];
     req.on('data', c => {
       size += c.length;
-      if (size > MAX_BODY) { reject(new Error('Слишком большой запрос')); req.destroy(); return; }
+      if (size > limit) { reject(new Error('Слишком большой запрос')); req.destroy(); return; }
       chunks.push(c);
     });
     req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
@@ -157,6 +182,16 @@ const server = http.createServer(async (req, res) => {
       const started = Date.now();
       const out = await complete(system, prompt, model);
       console.log(`${new Date().toISOString()} /chat ${model ?? 'default'} ${Date.now() - started}ms ${out.error ? 'ERR ' + out.error : 'ok'}`);
+      return send(res, out.error ? 502 : 200, out);
+    }
+    if (req.method === 'POST' && url.pathname === '/vision') {
+      const { system, prompt, model, images } = JSON.parse(await readBody(req, MAX_VISION_BODY));
+      if (typeof prompt !== 'string' || !prompt.trim()) return send(res, 400, { error: 'Пустой prompt' });
+      if (!Array.isArray(images) || !images.length) return send(res, 400, { error: 'Нет кадров' });
+      if (images.length > MAX_IMAGES) return send(res, 400, { error: `Слишком много кадров (максимум ${MAX_IMAGES})` });
+      const started = Date.now();
+      const out = await completeVision(system, prompt, images, model);
+      console.log(`${new Date().toISOString()} /vision ${model ?? 'default'} ${images.length} img ${Date.now() - started}ms ${out.error ? 'ERR ' + out.error : 'ok'}`);
       return send(res, out.error ? 502 : 200, out);
     }
     send(res, 404, { error: 'Not found' });
