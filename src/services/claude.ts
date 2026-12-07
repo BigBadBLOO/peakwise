@@ -36,6 +36,7 @@ export interface BridgeHealth {
   authMethod?: string;
   subscription?: string | null;
   error?: string;
+  features?: string[];
 }
 
 export function isBridgeConfigured(bridge: BridgeConfig): boolean {
@@ -48,12 +49,21 @@ function endpoint(bridge: BridgeConfig, path: string): string {
   return `${base}${path}`;
 }
 
-async function request(bridge: BridgeConfig, path: string, init: RequestInit = {}, timeoutMs: number): Promise<any> {
+export class CancelledError extends Error {
+  constructor() { super('Отменено'); this.name = 'CancelledError'; }
+}
+
+async function request(
+  bridge: BridgeConfig, path: string, init: RequestInit = {}, timeoutMs: number, cancel?: AbortSignal,
+): Promise<any> {
   if (!isBridgeConfigured(bridge)) {
     throw new Error('Подписка Claude не настроена — укажи адрес и токен моста в настройках.');
   }
+  if (cancel?.aborted) throw new CancelledError();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const onCancel = () => controller.abort();
+  cancel?.addEventListener('abort', onCancel);
   let response: Response;
   try {
     response = await fetch(endpoint(bridge, path), {
@@ -66,12 +76,14 @@ async function request(bridge: BridgeConfig, path: string, init: RequestInit = {
       },
     });
   } catch (e: any) {
+    if (cancel?.aborted) throw new CancelledError();
     if (e?.name === 'AbortError') throw new Error('Мост не ответил вовремя');
     throw new Error(isLocalBridge(bridge)
       ? 'Мост на телефоне не запущен. Открой Linux в omalauncher и запусти peakwise-bridge — его окно должно оставаться открытым.'
       : 'Мост недоступен. Проверь, что компьютер включён, bridge запущен и телефон в той же сети.');
   } finally {
     clearTimeout(timer);
+    cancel?.removeEventListener('abort', onCancel);
   }
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(data?.error ?? `HTTP ${response.status}`);
@@ -91,6 +103,16 @@ export async function claudeChat(
   return String(data.text ?? '');
 }
 
+export const OUTDATED_BRIDGE =
+  'Мост устарел и не умеет разбирать видео. Обнови скрипт моста (git pull) и перезапусти его.';
+
+// Проверка, что мост доступен и поддерживает нужную функцию (старые версии не отдают features).
+export async function ensureBridgeFeature(bridge: BridgeConfig, feature: string): Promise<void> {
+  const h = await request(bridge, '/health', {}, 60 * 1000);
+  if (!h?.ok) throw new Error(h?.error ?? 'Мост не готов');
+  if (!Array.isArray(h.features) || !h.features.includes(feature)) throw new Error(OUTDATED_BRIDGE);
+}
+
 export interface VisionImage {
   label: string;      // подпись перед картинкой, например «Кадр 3 — 1.4 с»
   base64: string;     // JPEG
@@ -103,12 +125,18 @@ export async function claudeVision(
   images: VisionImage[],
   systemPrompt?: string,
   model: 'haiku' | 'sonnet' | 'opus' = 'opus',
+  cancel?: AbortSignal,
 ): Promise<string> {
-  const data = await request(bridge, '/vision', {
-    method: 'POST',
-    body: JSON.stringify({ system: systemPrompt, prompt, model, images }),
-  }, 10 * 60 * 1000);
-  return String(data.text ?? '');
+  try {
+    const data = await request(bridge, '/vision', {
+      method: 'POST',
+      body: JSON.stringify({ system: systemPrompt, prompt, model, images }),
+    }, 10 * 60 * 1000, cancel);
+    return String(data.text ?? '');
+  } catch (e: any) {
+    if (e?.message === 'Not found') throw new Error(OUTDATED_BRIDGE);
+    throw e;
+  }
 }
 
 export interface ChatMessage {

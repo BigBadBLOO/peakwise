@@ -25,6 +25,8 @@ const TIMEOUT_MS = 10 * 60 * 1000;
 const MAX_BODY = 2 * 1024 * 1024;
 const MAX_VISION_BODY = 60 * 1024 * 1024; // кадры видео в base64
 const MAX_IMAGES = 40;
+// Что умеет эта версия моста — приложение проверяет перед долгими операциями
+const FEATURES = ['vision'];
 
 const tokenFile = path.join(os.homedir(), '.config', 'peakwise', 'bridge-token');
 
@@ -45,12 +47,14 @@ const TOKEN = loadToken();
 const childEnv = { ...process.env };
 delete childEnv.ANTHROPIC_API_KEY;
 
-function run(args, input) {
+function run(args, input, signal) {
   return new Promise(resolve => {
     const child = spawn(CLAUDE, args, { env: childEnv, cwd: os.tmpdir() });
     let stdout = '';
     let stderr = '';
     const timer = setTimeout(() => child.kill('SIGKILL'), TIMEOUT_MS);
+    // Клиент отменил запрос — не тратим подписку дальше
+    signal?.addEventListener('abort', () => child.kill('SIGKILL'), { once: true });
     child.stdout.on('data', d => { stdout += d; });
     child.stderr.on('data', d => { stderr += d; });
     child.on('error', err => {
@@ -95,7 +99,7 @@ async function complete(system, prompt, model) {
   return { error: msg.slice(0, 500) };
 }
 
-async function completeVision(system, prompt, images, model) {
+async function completeVision(system, prompt, images, model, signal) {
   const content = [];
   for (const img of images) {
     if (img.label) content.push({ type: 'text', text: String(img.label) });
@@ -104,7 +108,8 @@ async function completeVision(system, prompt, images, model) {
   content.push({ type: 'text', text: prompt });
   const message = JSON.stringify({ type: 'user', message: { role: 'user', content } }) + '\n';
 
-  const { code, stdout, stderr } = await run(claudeArgs(system, model, { streamInput: true }), message);
+  const { code, stdout, stderr } = await run(claudeArgs(system, model, { streamInput: true }), message, signal);
+  if (signal?.aborted) return { error: 'Отменено' };
   let data = null;
   for (const line of stdout.split('\n')) {
     if (!line.includes('"type":"result"')) continue;
@@ -134,11 +139,11 @@ async function health(probe) {
   if (status.authMethod !== 'claude.ai') {
     return { ok: false, ...info, error: `Claude Code вошёл через ${status.authMethod}, а не по подписке claude.ai` };
   }
-  if (!probe) return { ok: true, ...info };
+  if (!probe) return { ok: true, ...info, features: FEATURES };
 
   const res = await complete('Ответь одним словом.', 'Скажи: ok', 'haiku');
   if (res.error) return { ok: false, ...info, error: res.error };
-  return { ok: true, ...info };
+  return { ok: true, ...info, features: FEATURES };
 }
 
 function send(res, status, body) {
@@ -190,7 +195,13 @@ const server = http.createServer(async (req, res) => {
       if (!Array.isArray(images) || !images.length) return send(res, 400, { error: 'Нет кадров' });
       if (images.length > MAX_IMAGES) return send(res, 400, { error: `Слишком много кадров (максимум ${MAX_IMAGES})` });
       const started = Date.now();
-      const out = await completeVision(system, prompt, images, model);
+      const abort = new AbortController();
+      res.on('close', () => { if (!res.writableEnded) abort.abort(); });
+      const out = await completeVision(system, prompt, images, model, abort.signal);
+      if (abort.signal.aborted) {
+        console.log(`${new Date().toISOString()} /vision отменён клиентом через ${Date.now() - started}ms`);
+        return;
+      }
       console.log(`${new Date().toISOString()} /vision ${model ?? 'default'} ${images.length} img ${Date.now() - started}ms ${out.error ? 'ERR ' + out.error : 'ok'}`);
       return send(res, out.error ? 502 : 200, out);
     }

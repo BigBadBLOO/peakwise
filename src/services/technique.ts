@@ -6,17 +6,22 @@
 import * as FileSystem from 'expo-file-system/legacy';
 import * as ImagePicker from 'expo-image-picker';
 import * as VideoThumbnails from 'expo-video-thumbnails';
-import { BridgeConfig, claudeVision, VisionImage } from './claude';
+import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
+import { BridgeConfig, CancelledError, claudeVision, ensureBridgeFeature, VisionImage } from './claude';
 import { getExerciseHistory, FEELING_LABELS } from '../db/workout';
 import {
   TechniqueAnalysis, TechniqueIssue, TechniqueResult,
   createAnalysis, completeAnalysis, failAnalysis, getAnalyses, getAnalysis, markAnalysisPending,
-  newAnalysisId,
+  newAnalysisId, deleteAnalysis,
 } from '../db/technique';
 
-const MAX_FRAMES = 24;
+// На Android кадр берётся из ближайшего опорного кадра видео (обычно раз в ~1 с),
+// поэтому чаще 1 кадра в секунду брать бессмысленно — получатся дубли.
+const MAX_FRAMES = 30;
 const MIN_FRAMES = 8;
-const FRAMES_PER_SECOND = 1.5;
+const FRAMES_PER_SECOND = 1;
+// Длинная сторона кадра: позу видно, а запрос в разы легче, чем кадры 1080p/4K
+const FRAME_LONG_EDGE = 768;
 const UNKNOWN_DURATION_STEP_MS = 2000;
 const HISTORY_FOR_PROMPT = 5;
 const ROOT_DIR = `${FileSystem.documentDirectory}technique/`;
@@ -47,6 +52,7 @@ async function extractFrames(
   video: PickedVideo,
   dir: string,
   onProgress?: (done: number, total: number) => void,
+  cancel?: AbortSignal,
 ): Promise<{ uris: string[]; times: number[] }> {
   await FileSystem.makeDirectoryAsync(dir, { intermediates: true });
   const plan = video.durationMs
@@ -54,12 +60,31 @@ async function extractFrames(
     : Array.from({ length: MAX_FRAMES }, (_, i) => i * UNKNOWN_DURATION_STEP_MS);
   const uris: string[] = [];
   const times: number[] = [];
+  let lastMd5: string | undefined;
   for (let i = 0; i < plan.length; i++) {
+    if (cancel?.aborted) throw new CancelledError();
     onProgress?.(i, plan.length);
     try {
-      const thumb = await VideoThumbnails.getThumbnailAsync(video.uri, { time: plan[i], quality: 0.55 });
+      const thumb = await VideoThumbnails.getThumbnailAsync(video.uri, { time: plan[i], quality: 0.9 });
+      const ctx = ImageManipulator.manipulate(thumb.uri);
+      if (Math.max(thumb.width, thumb.height) > FRAME_LONG_EDGE) {
+        ctx.resize(thumb.width >= thumb.height ? { width: FRAME_LONG_EDGE } : { height: FRAME_LONG_EDGE });
+      }
+      const rendered = await ctx.renderAsync();
+      const saved = await rendered.saveAsync({ compress: 0.7, format: SaveFormat.JPEG });
+      FileSystem.deleteAsync(thumb.uri, { idempotent: true }).catch(() => {});
+
+      // Соседние метки могут попасть в один опорный кадр — такой дубль не отправляем
+      const info = await FileSystem.getInfoAsync(saved.uri, { md5: true });
+      const md5 = info.exists ? info.md5 : undefined;
+      if (md5 && md5 === lastMd5) {
+        FileSystem.deleteAsync(saved.uri, { idempotent: true }).catch(() => {});
+        continue;
+      }
+      lastMd5 = md5;
+
       const target = `${dir}frame_${String(i).padStart(2, '0')}.jpg`;
-      await FileSystem.moveAsync({ from: thumb.uri, to: target });
+      await FileSystem.moveAsync({ from: saved.uri, to: target });
       uris.push(target);
       times.push(plan[i]);
     } catch {
@@ -80,11 +105,27 @@ async function listFrames(dir: string): Promise<string[]> {
 // ── Запуск ──────────────────────────────────────────────────────────────────
 
 // Разборы, которые прямо сейчас идут в этом процессе (чтобы экран не предлагал «Повторить»).
-const running = new Set<string>();
+export interface RunInfo {
+  startedAt: number;
+  frames: number;
+  bytes: number;      // размер запроса — видно, если тормозит отправка
+  abort: AbortController;
+}
+const running = new Map<string, RunInfo>();
 const listeners = new Set<() => void>();
 
 export function isAnalysisRunning(id: string): boolean {
   return running.has(id);
+}
+
+export function getRunInfo(id: string): RunInfo | undefined {
+  return running.get(id);
+}
+
+// Отмена идущего разбора: запрос обрывается (мост при этом останавливает Claude),
+// а сам разбор удаляется вместе с кадрами.
+export function cancelAnalysis(id: string): void {
+  running.get(id)?.abort.abort();
 }
 
 export function subscribeAnalyses(fn: () => void): () => void {
@@ -102,15 +143,24 @@ export async function startAnalysis(
   video: PickedVideo,
   note: string,
   onProgress?: (done: number, total: number) => void,
-): Promise<string> {
+  cancel?: AbortSignal,
+): Promise<string | null> {
+  // Проверяем мост до нарезки — иначе ошибка про старый мост всплывёт только в конце
+  await ensureBridgeFeature(bridge, 'vision');
+  if (cancel?.aborted) return null;
   const id = newAnalysisId();
   const dir = `${ROOT_DIR}${id}/`;
   let frames: { uris: string[]; times: number[] };
   try {
-    frames = await extractFrames(video, dir, onProgress);
+    frames = await extractFrames(video, dir, onProgress, cancel);
   } catch (e) {
     await FileSystem.deleteAsync(dir, { idempotent: true }).catch(() => {});
+    if (e instanceof CancelledError) return null;
     throw e;
+  }
+  if (cancel?.aborted) {
+    await FileSystem.deleteAsync(dir, { idempotent: true }).catch(() => {});
+    return null;
   }
 
   const thumbUri = `${ROOT_DIR}thumb_${id}.jpg`;
@@ -128,7 +178,8 @@ export async function startAnalysis(
 
 export async function runAnalysis(bridge: BridgeConfig, id: string): Promise<void> {
   if (running.has(id)) return;
-  running.add(id);
+  const abort = new AbortController();
+  running.set(id, { startedAt: Date.now(), frames: 0, bytes: 0, abort });
   await markAnalysisPending(id);
   notify();
   try {
@@ -146,13 +197,27 @@ export async function runAnalysis(bridge: BridgeConfig, id: string): Promise<voi
       .filter(a => a.id !== id && a.status === 'done' && a.result && a.created_at < analysis.created_at)
       .slice(0, HISTORY_FOR_PROMPT);
     const prompt = await buildPrompt(analysis, history, images.length);
-    const raw = await claudeVision(bridge, prompt, images, SYSTEM_PROMPT, 'opus');
+    if (abort.signal.aborted) throw new CancelledError();
+    running.set(id, {
+      startedAt: Date.now(),
+      frames: images.length,
+      bytes: images.reduce((n, img) => n + img.base64.length, 0),
+      abort,
+    });
+    notify();
+    const raw = await claudeVision(bridge, prompt, images, SYSTEM_PROMPT, 'opus', abort.signal);
     const result = parseResult(raw);
 
     await completeAnalysis(id, result);
     await FileSystem.deleteAsync(analysis.frames_dir, { idempotent: true }).catch(() => {});
   } catch (e: any) {
-    await failAnalysis(id, e?.message ?? String(e));
+    if (abort.signal.aborted || e instanceof CancelledError) {
+      const a = await getAnalysis(id);
+      if (a) await removeAnalysisFiles(a);
+      await deleteAnalysis(id);
+    } else {
+      await failAnalysis(id, e?.message ?? String(e));
+    }
   } finally {
     running.delete(id);
     notify();

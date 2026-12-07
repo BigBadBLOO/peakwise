@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   View, Text, StyleSheet, ScrollView, TouchableOpacity, TextInput, Image,
   ActivityIndicator, Alert,
@@ -9,6 +9,7 @@ import { Icon } from '../../components/Icon';
 import { isBridgeConfigured } from '../../services/claude';
 import {
   pickVideo, startAnalysis, runAnalysis, isAnalysisRunning, subscribeAnalyses, removeAnalysisFiles,
+  getRunInfo, cancelAnalysis,
 } from '../../services/technique';
 import {
   TechniqueAnalysis, TechniqueIssue, getAnalyses, deleteAnalysis, failAnalysis,
@@ -39,6 +40,7 @@ export function TechniqueScreen({ route }: Props) {
   const [extracting, setExtracting] = useState<{ done: number; total: number } | null>(null);
   // null — раскрыт самый свежий разбор
   const [expanded, setExpanded] = useState<string | null>(null);
+  const extractAbort = useRef<AbortController | null>(null);
 
   const load = useCallback(async () => {
     const list = await getAnalyses(exerciseName);
@@ -59,6 +61,15 @@ export function TechniqueScreen({ route }: Props) {
     return subscribeAnalyses(load);
   }, [load]);
 
+  // Секундомер для идущих разборов
+  const hasPending = items.some(a => a.status === 'pending');
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    if (!hasPending) return;
+    const t = setInterval(() => setTick(x => x + 1), 1000);
+    return () => clearInterval(t);
+  }, [hasPending]);
+
   const upload = async () => {
     if (!bridgeReady) {
       Alert.alert('Claude не подключён', 'Открой Настройки → AI Provider и укажи адрес и токен моста.');
@@ -67,16 +78,45 @@ export function TechniqueScreen({ route }: Props) {
     try {
       const video = await pickVideo();
       if (!video) return;
+      const abort = new AbortController();
+      extractAbort.current = abort;
       setExtracting({ done: 0, total: 1 });
-      const id = await startAnalysis(settings.bridge, exerciseName, video, note, (done, total) =>
-        setExtracting({ done, total }));
-      setNote('');
-      setExpanded(id);
+      const id = await startAnalysis(settings.bridge, exerciseName, video, note, (done, total) => {
+        if (!abort.signal.aborted) setExtracting({ done, total });
+      }, abort.signal);
+      if (id) {
+        setNote('');
+        setExpanded(id);
+      }
     } catch (e: any) {
-      Alert.alert('Ошибка', e?.message ?? String(e));
+      if (!extractAbort.current?.signal.aborted) Alert.alert('Ошибка', e?.message ?? String(e));
     } finally {
+      extractAbort.current = null;
       setExtracting(null);
     }
+  };
+
+  const cancelExtract = () => {
+    extractAbort.current?.abort();
+    setExtracting(null);
+  };
+
+  const cancelPending = (a: TechniqueAnalysis) => {
+    Alert.alert('Отменить разбор?', 'Запрос к тренеру будет остановлен, видео придётся загрузить заново.', [
+      { text: 'Нет', style: 'cancel' },
+      {
+        text: 'Отменить разбор', style: 'destructive',
+        onPress: async () => {
+          if (isAnalysisRunning(a.id)) {
+            cancelAnalysis(a.id); // сервис сам удалит разбор, когда запрос оборвётся
+          } else {
+            await removeAnalysisFiles(a);
+            await deleteAnalysis(a.id);
+            await load();
+          }
+        },
+      },
+    ]);
   };
 
   const remove = (a: TechniqueAnalysis) => {
@@ -124,7 +164,9 @@ export function TechniqueScreen({ route }: Props) {
           {extracting ? (
             <>
               <ActivityIndicator color="#fff" size="small" />
-              <Text style={s.uploadBtnText}>Нарезаю кадры {extracting.done}/{extracting.total}</Text>
+              <Text style={s.uploadBtnText}>
+                {extracting.total > 1 ? `Нарезаю кадры ${extracting.done}/${extracting.total}` : 'Проверяю мост…'}
+              </Text>
             </>
           ) : (
             <>
@@ -133,6 +175,12 @@ export function TechniqueScreen({ route }: Props) {
             </>
           )}
         </TouchableOpacity>
+        {extracting && (
+          <TouchableOpacity style={s.cancelBtn} onPress={cancelExtract}>
+            <Icon name="close" size={14} color={colors.text3} />
+            <Text style={s.cancelText}>Отменить</Text>
+          </TouchableOpacity>
+        )}
         {!bridgeReady && (
           <Text style={s.warn}>Claude не подключён — настрой мост в Настройках.</Text>
         )}
@@ -175,6 +223,7 @@ export function TechniqueScreen({ route }: Props) {
             onToggle={() => setExpanded(openId === a.id ? '' : a.id)}
             onRetry={() => runAnalysis(settings.bridge, a.id)}
             onDelete={() => remove(a)}
+            onCancel={() => cancelPending(a)}
             s={s}
             colors={colors}
           />
@@ -184,12 +233,13 @@ export function TechniqueScreen({ route }: Props) {
   );
 }
 
-function AnalysisCard({ a, open, onToggle, onRetry, onDelete, s, colors }: {
+function AnalysisCard({ a, open, onToggle, onRetry, onDelete, onCancel, s, colors }: {
   a: TechniqueAnalysis;
   open: boolean;
   onToggle: () => void;
   onRetry: () => void;
   onDelete: () => void;
+  onCancel: () => void;
   s: ReturnType<typeof makeStyles>;
   colors: Colors;
 }) {
@@ -206,7 +256,7 @@ function AnalysisCard({ a, open, onToggle, onRetry, onDelete, s, colors }: {
           : <View style={[s.thumb, s.thumbEmpty]}><Icon name="video" size={18} color={colors.text4} /></View>}
         <View style={{ flex: 1 }}>
           <Text style={s.cardDate}>{formatDateTime(a.created_at)}</Text>
-          {pending && <Text style={s.cardSub}>Тренер смотрит видео…</Text>}
+          {pending && <Text style={s.cardSub}>{pendingText(a)}</Text>}
           {a.status === 'error' && <Text style={[s.cardSub, { color: colors.rateForgot }]} numberOfLines={2}>{a.error}</Text>}
           {r && <Text style={s.cardVerdict} numberOfLines={open ? undefined : 2}>{r.verdict}</Text>}
           {r && !open && r.issues.length > 0 && (
@@ -223,6 +273,15 @@ function AnalysisCard({ a, open, onToggle, onRetry, onDelete, s, colors }: {
           </View>
         )}
       </View>
+
+      {pending && (
+        <View style={s.actionsRow}>
+          <TouchableOpacity style={s.retryBtn} onPress={onCancel}>
+            <Icon name="close" size={14} color={colors.rateForgot} />
+            <Text style={[s.retryText, { color: colors.rateForgot }]}>Отменить</Text>
+          </TouchableOpacity>
+        </View>
+      )}
 
       {a.status === 'error' && (
         <View style={s.actionsRow}>
@@ -308,6 +367,15 @@ function AnalysisCard({ a, open, onToggle, onRetry, onDelete, s, colors }: {
   );
 }
 
+function pendingText(a: TechniqueAnalysis): string {
+  const run = getRunInfo(a.id);
+  if (!run) return 'Ожидает…';
+  if (!run.frames) return 'Готовлю кадры…';
+  const secs = Math.floor((Date.now() - run.startedAt) / 1000);
+  const mb = (run.bytes / 1024 / 1024).toFixed(1);
+  return `Тренер смотрит ${run.frames} кадров (${mb} МБ) · ${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`;
+}
+
 function scoreColor(score: number, c: Colors): string {
   return score >= 8 ? c.mint : score >= 5 ? c.rateHard : c.rateForgot;
 }
@@ -336,6 +404,11 @@ const makeStyles = (c: Colors) => StyleSheet.create({
   },
   uploadBtnOff: { opacity: 0.5 },
   uploadBtnText: { color: '#fff', fontWeight: '800', fontSize: 15 },
+  cancelBtn: {
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6,
+    backgroundColor: c.surface2, borderRadius: 12, padding: 12,
+  },
+  cancelText: { color: c.text3, fontWeight: '700', fontSize: 14 },
   warn: { fontSize: 12, color: c.rateForgot, fontWeight: '600' },
 
   sectionTitle: { fontSize: 13, fontWeight: '800', color: c.text2, letterSpacing: 0.5, textTransform: 'uppercase', marginTop: 4 },
