@@ -143,6 +143,10 @@ async function init(): Promise<SQLite.SQLiteDatabase> {
   await database.execAsync(
     'CREATE INDEX IF NOT EXISTS idx_technique_exercise ON workout_technique_analyses (exercise_name, created_at);',
   );
+  // Видео теперь режет сам Claude на мосте: храним копию видео (для повтора) и id задачи (для опроса)
+  for (const col of ['video_uri TEXT DEFAULT NULL', 'job_id TEXT DEFAULT NULL']) {
+    try { await database.execAsync(`ALTER TABLE workout_technique_analyses ADD COLUMN ${col};`); } catch {}
+  }
 
   await database.execAsync(`
     CREATE TABLE IF NOT EXISTS essay_sessions (

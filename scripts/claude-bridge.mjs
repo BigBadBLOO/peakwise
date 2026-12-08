@@ -14,7 +14,7 @@ import os from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 
 const PORT = Number(process.env.PORT ?? 8787);
 // 0.0.0.0 — доступен из Wi-Fi (мост на компьютере); 127.0.0.1 — только с этого же устройства (мост на телефоне).
@@ -23,10 +23,16 @@ const LOCAL = HOST === '127.0.0.1' || HOST === 'localhost';
 const CLAUDE = process.env.CLAUDE_BIN ?? 'claude';
 const TIMEOUT_MS = 10 * 60 * 1000;
 const MAX_BODY = 2 * 1024 * 1024;
-const MAX_VISION_BODY = 60 * 1024 * 1024; // кадры видео в base64
-const MAX_IMAGES = 40;
-// Что умеет эта версия моста — приложение проверяет перед долгими операциями
-const FEATURES = ['vision'];
+
+// Разбор видео — фоновая задача: телефон загружает видео и опрашивает статус,
+// поэтому обрыв соединения (шторка, фон) не убивает разбор.
+const JOBS_DIR = path.join(os.tmpdir(), 'peakwise-jobs');
+const MAX_VIDEO_BYTES = 1024 * 1024 * 1024;
+const JOB_TIMEOUT_MS = 20 * 60 * 1000;
+const JOB_KEEP_MS = 60 * 60 * 1000;          // сколько держим готовый результат
+const UPLOAD_WAIT_MS = 15 * 60 * 1000;       // сколько ждём загрузку видео
+const JOB_MAX_TURNS = '80';
+const FFMPEG = process.env.FFMPEG_BIN ?? 'ffmpeg';
 
 const tokenFile = path.join(os.homedir(), '.config', 'peakwise', 'bridge-token');
 
@@ -71,13 +77,10 @@ function run(args, input, signal) {
 
 // Как в amanu: CLI работает как текстовое дополнение, а не агент —
 // без инструментов, хуков, MCP, скиллов и истории сессий.
-function claudeArgs(system, model, { streamInput = false } = {}) {
+function claudeArgs(system, model) {
   const args = [
     '--print',
-    ...(streamInput
-      // Картинки в CLI можно передать только сообщением в формате stream-json
-      ? ['--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose']
-      : ['--output-format', 'json']),
+    '--output-format', 'json',
     '--tools', '',
     '--setting-sources', '',
     '--mcp-config', '{"mcpServers":{}}',
@@ -96,27 +99,6 @@ async function complete(system, prompt, model) {
   try { data = JSON.parse(stdout); } catch {}
   if (data && !data.is_error && code === 0) return { text: String(data.result ?? '') };
   const msg = (data?.result || stderr || stdout || `claude завершился с кодом ${code}`).trim();
-  return { error: msg.slice(0, 500) };
-}
-
-async function completeVision(system, prompt, images, model, signal) {
-  const content = [];
-  for (const img of images) {
-    if (img.label) content.push({ type: 'text', text: String(img.label) });
-    content.push({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: String(img.base64) } });
-  }
-  content.push({ type: 'text', text: prompt });
-  const message = JSON.stringify({ type: 'user', message: { role: 'user', content } }) + '\n';
-
-  const { code, stdout, stderr } = await run(claudeArgs(system, model, { streamInput: true }), message, signal);
-  if (signal?.aborted) return { error: 'Отменено' };
-  let data = null;
-  for (const line of stdout.split('\n')) {
-    if (!line.includes('"type":"result"')) continue;
-    try { data = JSON.parse(line); } catch {}
-  }
-  if (data && !data.is_error && code === 0) return { text: String(data.result ?? '') };
-  const msg = (data?.result || stderr || `claude завершился с кодом ${code}`).trim();
   return { error: msg.slice(0, 500) };
 }
 
@@ -139,11 +121,151 @@ async function health(probe) {
   if (status.authMethod !== 'claude.ai') {
     return { ok: false, ...info, error: `Claude Code вошёл через ${status.authMethod}, а не по подписке claude.ai` };
   }
-  if (!probe) return { ok: true, ...info, features: FEATURES };
+  if (!probe) return { ok: true, ...info };
 
   const res = await complete('Ответь одним словом.', 'Скажи: ok', 'haiku');
   if (res.error) return { ok: false, ...info, error: res.error };
-  return { ok: true, ...info, features: FEATURES };
+  return { ok: true, ...info };
+}
+
+// ── Разбор видео ─────────────────────────────────────────────────────────────
+// Claude Code получает видео файлом и сам режет его ffmpeg-ом: сначала обзорно,
+// потом плотно вокруг ключевых моментов. Разрешены только ffmpeg/ffprobe и чтение
+// файлов, писать можно только внутри папки задачи.
+
+const jobs = new Map();
+
+function ffmpegAvailable() {
+  const r = spawnSync(FFMPEG, ['-version'], { stdio: 'ignore' });
+  return r.status === 0;
+}
+
+function videoJobArgs(system, model) {
+  const args = [
+    '--print',
+    '--output-format', 'stream-json', '--verbose',
+    '--tools', 'Bash,Read',
+    '--allowedTools', 'Bash(ffmpeg:*)', 'Bash(ffprobe:*)', 'Read',
+    '--permission-mode', 'acceptEdits',
+    '--max-turns', JOB_MAX_TURNS,
+    '--setting-sources', '',
+    '--mcp-config', '{"mcpServers":{}}',
+    '--strict-mcp-config',
+    '--disable-slash-commands',
+    '--no-session-persistence',
+  ];
+  if (system) args.push('--system-prompt', system);
+  if (model) args.push('--model', model);
+  return args;
+}
+
+function publicJob(job) {
+  return {
+    id: job.id,
+    status: job.status,              // uploading | running | done | error
+    activity: job.activity,
+    framesViewed: job.framesViewed,
+    elapsedMs: Date.now() - (job.startedAt ?? job.createdAt),
+    result: job.result,
+    error: job.error,
+    thumb: job.thumb,                // jpeg base64
+  };
+}
+
+function finishJob(job, patch) {
+  Object.assign(job, patch, { finishedAt: Date.now(), child: null });
+  clearTimeout(job.timer);
+  fs.rm(job.dir, { recursive: true, force: true }, () => {});
+  const secs = Math.round((Date.now() - (job.startedAt ?? job.createdAt)) / 1000);
+  console.log(`${new Date().toISOString()} video-job ${job.id} ${job.status} за ${secs}s, кадров просмотрено ${job.framesViewed}${job.error ? ' ERR ' + job.error : ''}`);
+}
+
+function makeThumb(job) {
+  const out = path.join(job.dir, 'thumb.jpg');
+  const r = spawnSync(FFMPEG, ['-loglevel', 'error', '-ss', '1', '-i', job.videoPath, '-frames:v', '1', '-vf', 'scale=320:-2', '-q:v', '5', '-y', out]);
+  if (r.status !== 0) return null;
+  try { return fs.readFileSync(out).toString('base64'); } catch { return null; }
+}
+
+function startJob(job) {
+  job.status = 'running';
+  job.startedAt = Date.now();
+  job.activity = 'Запускаю тренера';
+  job.thumb = makeThumb(job);
+
+  const child = spawn(CLAUDE, videoJobArgs(job.system, job.model), { env: childEnv, cwd: job.dir });
+  job.child = child;
+  job.timer = setTimeout(() => {
+    child.kill('SIGKILL');
+    finishJob(job, { status: 'error', error: 'Разбор занял слишком много времени' });
+  }, JOB_TIMEOUT_MS);
+
+  let buf = '';
+  let stderr = '';
+  let final = null;
+  child.stdout.on('data', chunk => {
+    buf += chunk;
+    let nl;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, nl);
+      buf = buf.slice(nl + 1);
+      let ev;
+      try { ev = JSON.parse(line); } catch { continue; }
+      if (ev.type === 'assistant') {
+        for (const c of ev.message?.content ?? []) {
+          if (c.type !== 'tool_use') continue;
+          const cmd = String(c.input?.command ?? '');
+          if (c.name === 'Read') { job.framesViewed++; job.activity = 'Смотрит кадры'; }
+          else if (/^\s*ffprobe/.test(cmd)) job.activity = 'Изучает видео';
+          else if (/^\s*ffmpeg/.test(cmd)) job.activity = job.framesViewed ? 'Дорезает ключевые моменты' : 'Нарезает кадры';
+        }
+      } else if (ev.type === 'result') {
+        final = ev;
+        job.activity = 'Пишет разбор';
+      }
+    }
+  });
+  child.stderr.on('data', d => { stderr += d; });
+  child.on('error', err => {
+    if (job.status !== 'running') return;
+    finishJob(job, { status: 'error', error: err.code === 'ENOENT' ? `${CLAUDE} не найден в PATH` : err.message });
+  });
+  child.on('close', code => {
+    if (job.status !== 'running') return; // отменено или таймаут
+    if (final && !final.is_error && code === 0) finishJob(job, { status: 'done', result: String(final.result ?? '') });
+    else finishJob(job, { status: 'error', error: (final?.result || stderr || `claude завершился с кодом ${code}`).trim().slice(0, 500) });
+  });
+  child.stdin.end(job.prompt);
+}
+
+function cancelJob(job) {
+  if (job.child) job.child.kill('SIGKILL');
+  if (job.status === 'uploading' || job.status === 'running') finishJob(job, { status: 'error', error: 'Отменено' });
+  jobs.delete(job.id);
+}
+
+// Уборка: забытые загрузки и старые результаты
+setInterval(() => {
+  const now = Date.now();
+  for (const job of jobs.values()) {
+    if (job.status === 'uploading' && now - job.createdAt > UPLOAD_WAIT_MS) cancelJob(job);
+    else if (job.finishedAt && now - job.finishedAt > JOB_KEEP_MS) jobs.delete(job.id);
+  }
+}, 60 * 1000).unref();
+
+function receiveVideo(req, job) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const out = fs.createWriteStream(job.videoPath);
+    req.on('data', c => {
+      size += c.length;
+      if (size > MAX_VIDEO_BYTES) { req.destroy(); out.destroy(); reject(new Error('Видео больше 1 ГБ')); }
+    });
+    req.pipe(out);
+    out.on('finish', () => resolve(size));
+    out.on('error', reject);
+    req.on('error', reject);
+  });
 }
 
 function send(res, status, body) {
@@ -189,21 +311,42 @@ const server = http.createServer(async (req, res) => {
       console.log(`${new Date().toISOString()} /chat ${model ?? 'default'} ${Date.now() - started}ms ${out.error ? 'ERR ' + out.error : 'ok'}`);
       return send(res, out.error ? 502 : 200, out);
     }
-    if (req.method === 'POST' && url.pathname === '/vision') {
-      const { system, prompt, model, images } = JSON.parse(await readBody(req, MAX_VISION_BODY));
+    // 1) создать задачу; 2) PUT видео; 3) опрашивать GET; DELETE — отмена
+    if (req.method === 'POST' && url.pathname === '/video-jobs') {
+      const { system, prompt, model } = JSON.parse(await readBody(req));
       if (typeof prompt !== 'string' || !prompt.trim()) return send(res, 400, { error: 'Пустой prompt' });
-      if (!Array.isArray(images) || !images.length) return send(res, 400, { error: 'Нет кадров' });
-      if (images.length > MAX_IMAGES) return send(res, 400, { error: `Слишком много кадров (максимум ${MAX_IMAGES})` });
-      const started = Date.now();
-      const abort = new AbortController();
-      res.on('close', () => { if (!res.writableEnded) abort.abort(); });
-      const out = await completeVision(system, prompt, images, model, abort.signal);
-      if (abort.signal.aborted) {
-        console.log(`${new Date().toISOString()} /vision отменён клиентом через ${Date.now() - started}ms`);
-        return;
+      if (!ffmpegAvailable()) {
+        return send(res, 503, { error: 'На устройстве с мостом нет ffmpeg. Установи его (Linux: apt install ffmpeg, Mac: brew install ffmpeg) и повтори.' });
       }
-      console.log(`${new Date().toISOString()} /vision ${model ?? 'default'} ${images.length} img ${Date.now() - started}ms ${out.error ? 'ERR ' + out.error : 'ok'}`);
-      return send(res, out.error ? 502 : 200, out);
+      const id = crypto.randomBytes(9).toString('base64url');
+      const dir = path.join(JOBS_DIR, id);
+      fs.mkdirSync(path.join(dir, 'frames'), { recursive: true });
+      const job = {
+        id, dir, system, prompt, model, createdAt: Date.now(),
+        status: 'uploading', activity: 'Ждёт видео', framesViewed: 0,
+        videoPath: path.join(dir, 'video.mp4'),
+      };
+      jobs.set(id, job);
+      console.log(`${new Date().toISOString()} video-job ${id} создан (${model ?? 'default'})`);
+      return send(res, 200, { id });
+    }
+    const jobMatch = /^\/video-jobs\/([\w-]+)(\/video)?$/.exec(url.pathname);
+    if (jobMatch) {
+      const job = jobs.get(jobMatch[1]);
+      if (!job) return send(res, 404, { error: 'Задача не найдена — мост мог перезапуститься' });
+      if (req.method === 'PUT' && jobMatch[2]) {
+        if (job.status !== 'uploading') return send(res, 409, { error: 'Видео уже загружено' });
+        const size = await receiveVideo(req, job);
+        console.log(`${new Date().toISOString()} video-job ${job.id} видео ${(size / 1024 / 1024).toFixed(1)} МБ`);
+        startJob(job);
+        return send(res, 200, publicJob(job));
+      }
+      if (req.method === 'GET' && !jobMatch[2]) return send(res, 200, publicJob(job));
+      if (req.method === 'DELETE' && !jobMatch[2]) {
+        cancelJob(job);
+        console.log(`${new Date().toISOString()} video-job ${job.id} отменён`);
+        return send(res, 200, { ok: true });
+      }
     }
     send(res, 404, { error: 'Not found' });
   } catch (e) {

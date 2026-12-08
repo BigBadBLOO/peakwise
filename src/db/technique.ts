@@ -30,8 +30,8 @@ export interface TechniqueAnalysis {
   created_at: number;
   status: AnalysisStatus;
   note: string;
-  frames_dir: string | null;
-  frame_times: number[];
+  video_uri: string | null;     // копия видео до окончания разбора — для повтора
+  job_id: string | null;        // задача на мосте — чтобы дождаться результата после перезапуска
   thumb_uri: string | null;
   result: TechniqueResult | null;
   error: string | null;
@@ -44,8 +44,8 @@ interface Row {
   created_at: number;
   status: AnalysisStatus;
   note: string | null;
-  frames_dir: string | null;
-  frame_times: string | null;
+  video_uri: string | null;
+  job_id: string | null;
   thumb_uri: string | null;
   result: string | null;
   error: string | null;
@@ -53,10 +53,12 @@ interface Row {
 
 function parse(row: Row): TechniqueAnalysis {
   let result: TechniqueResult | null = null;
-  let frameTimes: number[] = [];
   try { result = row.result ? JSON.parse(row.result) : null; } catch {}
-  try { frameTimes = row.frame_times ? JSON.parse(row.frame_times) : []; } catch {}
-  return { ...row, note: row.note ?? '', frame_times: frameTimes, result };
+  return {
+    id: row.id, exercise_name: row.exercise_name, session_id: row.session_id, created_at: row.created_at,
+    status: row.status, note: row.note ?? '', video_uri: row.video_uri, job_id: row.job_id,
+    thumb_uri: row.thumb_uri, result, error: row.error,
+  };
 }
 
 export function newAnalysisId(): string {
@@ -68,17 +70,20 @@ export async function createAnalysis(a: {
   exerciseName: string;
   sessionId: string | null;
   note: string;
-  framesDir: string;
-  frameTimes: number[];
-  thumbUri: string | null;
+  videoUri: string;
 }): Promise<void> {
   const db = await getDb();
   await db.runAsync(
     `INSERT INTO workout_technique_analyses
-       (id, exercise_name, session_id, created_at, status, note, frames_dir, frame_times, thumb_uri)
-     VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?)`,
-    a.id, a.exerciseName, a.sessionId, Date.now(), a.note, a.framesDir, JSON.stringify(a.frameTimes), a.thumbUri,
+       (id, exercise_name, session_id, created_at, status, note, video_uri)
+     VALUES (?, ?, ?, ?, 'pending', ?, ?)`,
+    a.id, a.exerciseName, a.sessionId, Date.now(), a.note, a.videoUri,
   );
+}
+
+export async function setAnalysisJob(id: string, jobId: string | null): Promise<void> {
+  const db = await getDb();
+  await db.runAsync('UPDATE workout_technique_analyses SET job_id = ? WHERE id = ?', jobId, id);
 }
 
 export async function markAnalysisPending(id: string): Promise<void> {
@@ -88,18 +93,25 @@ export async function markAnalysisPending(id: string): Promise<void> {
   );
 }
 
-export async function completeAnalysis(id: string, result: TechniqueResult): Promise<void> {
+export async function completeAnalysis(id: string, result: TechniqueResult, thumbUri: string | null): Promise<void> {
   const db = await getDb();
   await db.runAsync(
-    `UPDATE workout_technique_analyses SET status = 'done', result = ?, error = NULL, frames_dir = NULL WHERE id = ?`,
-    JSON.stringify(result), id,
+    `UPDATE workout_technique_analyses
+     SET status = 'done', result = ?, error = NULL, video_uri = NULL, job_id = NULL,
+         thumb_uri = COALESCE(?, thumb_uri)
+     WHERE id = ?`,
+    JSON.stringify(result), thumbUri, id,
   );
 }
 
-export async function failAnalysis(id: string, error: string): Promise<void> {
+// keepJob — задача на мосте, возможно, ещё идёт (мост был недоступен): «Повторить» дождётся её.
+export async function failAnalysis(id: string, error: string, keepJob = false): Promise<void> {
   const db = await getDb();
   await db.runAsync(
-    `UPDATE workout_technique_analyses SET status = 'error', error = ? WHERE id = ?`, error, id,
+    `UPDATE workout_technique_analyses
+     SET status = 'error', error = ?, job_id = CASE WHEN ? THEN job_id ELSE NULL END
+     WHERE id = ?`,
+    error, keepJob ? 1 : 0, id,
   );
 }
 

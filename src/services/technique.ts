@@ -1,30 +1,29 @@
 // Разбор техники по видео подхода.
-// Видео режется на кадры прямо на телефоне (expo-video-thumbnails), кадры уходят на мост,
-// мост передаёт их в Claude Code. В промпт добавляется история прошлых разборов этого
-// упражнения — так тренер видит, исправлены ли старые ошибки и не появились ли новые.
+// Видео целиком уходит на мост, там Claude Code сам режет его ffmpeg-ом (сначала обзорно,
+// потом плотно вокруг ключевых моментов) и смотрит кадры. Разбор — фоновая задача на мосте:
+// телефон загружает видео и опрашивает статус, поэтому обрыв связи или сворачивание
+// приложения не убивают разбор. В промпт добавляется история прошлых разборов упражнения.
 
 import * as FileSystem from 'expo-file-system/legacy';
 import * as ImagePicker from 'expo-image-picker';
-import * as VideoThumbnails from 'expo-video-thumbnails';
-import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
-import { BridgeConfig, CancelledError, claudeVision, VisionImage } from './claude';
+import {
+  BridgeConfig, CancelledError, JobNotFoundError, VideoJob,
+  bridgeAuthHeaders, cancelVideoJob, createVideoJob, getVideoJob, videoUploadUrl,
+} from './claude';
 import { getExerciseHistory, FEELING_LABELS } from '../db/workout';
 import {
   TechniqueAnalysis, TechniqueIssue, TechniqueResult,
   createAnalysis, completeAnalysis, failAnalysis, getAnalyses, getAnalysis, markAnalysisPending,
-  newAnalysisId, deleteAnalysis,
+  newAnalysisId, deleteAnalysis, setAnalysisJob,
 } from '../db/technique';
 
-// На Android кадр берётся из ближайшего опорного кадра видео (обычно раз в ~1 с),
-// поэтому чаще 1 кадра в секунду брать бессмысленно — получатся дубли.
-const MAX_FRAMES = 30;
-const MIN_FRAMES = 8;
-const FRAMES_PER_SECOND = 1;
-// Длинная сторона кадра: позу видно, а запрос в разы легче, чем кадры 1080p/4K
-const FRAME_LONG_EDGE = 768;
-const UNKNOWN_DURATION_STEP_MS = 2000;
 const HISTORY_FOR_PROMPT = 5;
+const POLL_MS = 3000;
+// Сколько терпим недоступность моста во время опроса (шторка, фон, моргнул Wi-Fi)
+const POLL_GIVE_UP_MS = 5 * 60 * 1000;
 const ROOT_DIR = `${FileSystem.documentDirectory}technique/`;
+
+class BridgeUnreachableError extends Error {}
 
 export interface PickedVideo {
   uri: string;
@@ -41,76 +40,18 @@ export async function pickVideo(): Promise<PickedVideo | null> {
   return { uri: a.uri, durationMs: a.duration ?? null };
 }
 
-function frameTimes(durationMs: number): number[] {
-  const count = Math.max(MIN_FRAMES, Math.min(MAX_FRAMES, Math.round((durationMs / 1000) * FRAMES_PER_SECOND)));
-  // Последний кадр чуть раньше конца — на самом конце декодер часто возвращает ошибку
-  const end = Math.max(0, durationMs - 250);
-  return Array.from({ length: count }, (_, i) => Math.round((end * i) / Math.max(1, count - 1)));
-}
-
-async function extractFrames(
-  video: PickedVideo,
-  dir: string,
-  onProgress?: (done: number, total: number) => void,
-  cancel?: AbortSignal,
-): Promise<{ uris: string[]; times: number[] }> {
-  await FileSystem.makeDirectoryAsync(dir, { intermediates: true });
-  const plan = video.durationMs
-    ? frameTimes(video.durationMs)
-    : Array.from({ length: MAX_FRAMES }, (_, i) => i * UNKNOWN_DURATION_STEP_MS);
-  const uris: string[] = [];
-  const times: number[] = [];
-  let lastMd5: string | undefined;
-  for (let i = 0; i < plan.length; i++) {
-    if (cancel?.aborted) throw new CancelledError();
-    onProgress?.(i, plan.length);
-    try {
-      const thumb = await VideoThumbnails.getThumbnailAsync(video.uri, { time: plan[i], quality: 0.9 });
-      const ctx = ImageManipulator.manipulate(thumb.uri);
-      if (Math.max(thumb.width, thumb.height) > FRAME_LONG_EDGE) {
-        ctx.resize(thumb.width >= thumb.height ? { width: FRAME_LONG_EDGE } : { height: FRAME_LONG_EDGE });
-      }
-      const rendered = await ctx.renderAsync();
-      const saved = await rendered.saveAsync({ compress: 0.7, format: SaveFormat.JPEG });
-      FileSystem.deleteAsync(thumb.uri, { idempotent: true }).catch(() => {});
-
-      // Соседние метки могут попасть в один опорный кадр — такой дубль не отправляем
-      const info = await FileSystem.getInfoAsync(saved.uri, { md5: true });
-      const md5 = info.exists ? info.md5 : undefined;
-      if (md5 && md5 === lastMd5) {
-        FileSystem.deleteAsync(saved.uri, { idempotent: true }).catch(() => {});
-        continue;
-      }
-      lastMd5 = md5;
-
-      const target = `${dir}frame_${String(i).padStart(2, '0')}.jpg`;
-      await FileSystem.moveAsync({ from: saved.uri, to: target });
-      uris.push(target);
-      times.push(plan[i]);
-    } catch {
-      // Без известной длительности идём, пока видео не кончится
-      if (!video.durationMs && uris.length > 0) break;
-    }
-  }
-  onProgress?.(plan.length, plan.length);
-  if (uris.length < 3) throw new Error('Не удалось извлечь кадры из видео');
-  return { uris, times };
-}
-
-async function listFrames(dir: string): Promise<string[]> {
-  const names = await FileSystem.readDirectoryAsync(dir);
-  return names.filter(n => n.startsWith('frame_') && n.endsWith('.jpg')).sort().map(n => dir + n);
-}
-
 // ── Запуск ──────────────────────────────────────────────────────────────────
 
-// Разборы, которые прямо сейчас идут в этом процессе (чтобы экран не предлагал «Повторить»).
 export interface RunInfo {
   startedAt: number;
-  frames: number;
-  bytes: number;      // размер запроса — видно, если тормозит отправка
+  stage: 'upload' | 'job';
+  uploadProgress: number;     // 0..1
+  job: VideoJob | null;
   abort: AbortController;
+  upload: FileSystem.UploadTask | null;
 }
+
+// Разборы, которые прямо сейчас идут в этом процессе
 const running = new Map<string, RunInfo>();
 const listeners = new Set<() => void>();
 
@@ -122,12 +63,6 @@ export function getRunInfo(id: string): RunInfo | undefined {
   return running.get(id);
 }
 
-// Отмена идущего разбора: запрос обрывается (мост при этом останавливает Claude),
-// а сам разбор удаляется вместе с кадрами.
-export function cancelAnalysis(id: string): void {
-  running.get(id)?.abort.abort();
-}
-
 export function subscribeAnalyses(fn: () => void): () => void {
   listeners.add(fn);
   return () => { listeners.delete(fn); };
@@ -137,83 +72,166 @@ function notify() {
   listeners.forEach(fn => fn());
 }
 
+// Отмена: загрузка обрывается, задача на мосте останавливается, разбор удаляется.
+export function cancelAnalysis(id: string): void {
+  const run = running.get(id);
+  if (!run) return;
+  run.abort.abort();
+  run.upload?.cancelAsync().catch(() => {});
+}
+
 export async function startAnalysis(
   bridge: BridgeConfig,
   exerciseName: string,
   video: PickedVideo,
   note: string,
-  onProgress?: (done: number, total: number) => void,
-  cancel?: AbortSignal,
-): Promise<string | null> {
+): Promise<string> {
   const id = newAnalysisId();
-  const dir = `${ROOT_DIR}${id}/`;
-  let frames: { uris: string[]; times: number[] };
-  try {
-    frames = await extractFrames(video, dir, onProgress, cancel);
-  } catch (e) {
-    await FileSystem.deleteAsync(dir, { idempotent: true }).catch(() => {});
-    if (e instanceof CancelledError) return null;
-    throw e;
-  }
-  if (cancel?.aborted) {
-    await FileSystem.deleteAsync(dir, { idempotent: true }).catch(() => {});
-    return null;
-  }
-
-  const thumbUri = `${ROOT_DIR}thumb_${id}.jpg`;
-  await FileSystem.copyAsync({ from: frames.uris[Math.floor(frames.uris.length / 2)], to: thumbUri });
+  await FileSystem.makeDirectoryAsync(ROOT_DIR, { intermediates: true }).catch(() => {});
+  // Своя копия видео: файл из галереи может исчезнуть из кэша, а он нужен для повтора
+  const ext = /\.(\w{2,4})(?:\?|$)/.exec(video.uri)?.[1] ?? 'mp4';
+  const videoUri = `${ROOT_DIR}video_${id}.${ext}`;
+  await FileSystem.copyAsync({ from: video.uri, to: videoUri });
 
   const [last] = await getExerciseHistory(exerciseName, 1);
-  await createAnalysis({
-    id, exerciseName, sessionId: last?.session_id ?? null, note: note.trim(),
-    framesDir: dir, frameTimes: frames.times, thumbUri,
-  });
+  await createAnalysis({ id, exerciseName, sessionId: last?.session_id ?? null, note: note.trim(), videoUri });
   notify();
   runAnalysis(bridge, id);
   return id;
 }
 
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise(resolve => {
+    const t = setTimeout(resolve, ms);
+    signal.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
+  });
+}
+
+async function uploadVideo(bridge: BridgeConfig, jobId: string, videoUri: string, run: RunInfo): Promise<void> {
+  const task = FileSystem.createUploadTask(
+    videoUploadUrl(bridge, jobId),
+    videoUri,
+    {
+      httpMethod: 'PUT',
+      uploadType: FileSystem.FileSystemUploadType.BINARY_CONTENT,
+      headers: { ...bridgeAuthHeaders(bridge), 'content-type': 'application/octet-stream' },
+    },
+    p => {
+      run.uploadProgress = p.totalBytesExpectedToSend > 0 ? p.totalBytesSent / p.totalBytesExpectedToSend : 0;
+      notify();
+    },
+  );
+  run.upload = task;
+  let res: FileSystem.FileSystemUploadResult | null | undefined;
+  try {
+    res = await task.uploadAsync();
+  } catch (e: any) {
+    if (run.abort.signal.aborted) throw new CancelledError();
+    throw new Error(`Не удалось загрузить видео на мост: ${e?.message ?? e}`);
+  } finally {
+    run.upload = null;
+  }
+  if (run.abort.signal.aborted || !res) throw new CancelledError();
+  if (res.status !== 200) {
+    let msg = `HTTP ${res.status}`;
+    try { msg = JSON.parse(res.body).error ?? msg; } catch {}
+    throw new Error(msg);
+  }
+}
+
+async function pollJob(bridge: BridgeConfig, jobId: string, run: RunInfo): Promise<VideoJob> {
+  let failingSince: number | null = null;
+  while (true) {
+    if (run.abort.signal.aborted) throw new CancelledError();
+    let job: VideoJob | null = null;
+    try {
+      job = await getVideoJob(bridge, jobId, run.abort.signal);
+    } catch (e: any) {
+      if (e instanceof CancelledError || run.abort.signal.aborted) throw new CancelledError();
+      if (e instanceof JobNotFoundError) {
+        throw new Error('Мост был перезапущен, и разбор потерялся. Нажми «Повторить».');
+      }
+      // Мост временно недоступен (шторка, фон, моргнула сеть) — разбор на нём продолжается, ждём
+      failingSince ??= Date.now();
+      if (Date.now() - failingSince > POLL_GIVE_UP_MS) {
+        throw new BridgeUnreachableError(
+          `Мост не отвечает больше 5 минут: ${e?.message ?? e}. Нажми «Повторить», когда он снова будет доступен.`,
+        );
+      }
+    }
+    if (job) {
+      failingSince = null;
+      run.job = job;
+      notify();
+      if (job.status === 'done') return job;
+      if (job.status === 'error') throw new Error(job.error ?? 'Ошибка разбора на мосте');
+    }
+    await sleep(POLL_MS, run.abort.signal);
+  }
+}
+
 export async function runAnalysis(bridge: BridgeConfig, id: string): Promise<void> {
   if (running.has(id)) return;
-  const abort = new AbortController();
-  running.set(id, { startedAt: Date.now(), frames: 0, bytes: 0, abort });
+  const run: RunInfo = {
+    startedAt: Date.now(), stage: 'upload', uploadProgress: 0, job: null,
+    abort: new AbortController(), upload: null,
+  };
+  running.set(id, run);
   await markAnalysisPending(id);
   notify();
+
+  let jobId: string | null = null;
   try {
     const analysis = await getAnalysis(id);
     if (!analysis) return;
-    if (!analysis.frames_dir) throw new Error('Кадры этого видео удалены — загрузи видео заново');
+    jobId = analysis.job_id;
 
-    const uris = await listFrames(analysis.frames_dir);
-    const images: VisionImage[] = await Promise.all(uris.map(async (uri, i) => ({
-      label: `Кадр ${i + 1} — ${formatSec(analysis.frame_times[i])}`,
-      base64: await FileSystem.readAsStringAsync(uri, { encoding: FileSystem.EncodingType.Base64 }),
-    })));
+    // После перезапуска приложения задача на мосте может быть ещё жива — просто ждём её
+    if (jobId) {
+      try {
+        run.job = await getVideoJob(bridge, jobId, run.abort.signal);
+        if (run.job.status === 'uploading') jobId = null; // загрузка оборвалась — начнём заново
+      } catch (e) {
+        if (e instanceof JobNotFoundError) jobId = null;
+        else if (e instanceof CancelledError) throw e;
+        // мост недоступен — пусть с этим разбирается опрос
+      }
+    }
 
-    const history = (await getAnalyses(analysis.exercise_name))
-      .filter(a => a.id !== id && a.status === 'done' && a.result && a.created_at < analysis.created_at)
-      .slice(0, HISTORY_FOR_PROMPT);
-    const prompt = await buildPrompt(analysis, history, images.length);
-    if (abort.signal.aborted) throw new CancelledError();
-    running.set(id, {
-      startedAt: Date.now(),
-      frames: images.length,
-      bytes: images.reduce((n, img) => n + img.base64.length, 0),
-      abort,
-    });
+    if (!jobId) {
+      if (!analysis.video_uri || !(await FileSystem.getInfoAsync(analysis.video_uri)).exists) {
+        throw new Error('Видео этого разбора удалено — загрузи его заново');
+      }
+      const history = (await getAnalyses(analysis.exercise_name))
+        .filter(a => a.id !== id && a.status === 'done' && a.result && a.created_at < analysis.created_at)
+        .slice(0, HISTORY_FOR_PROMPT);
+      const prompt = await buildPrompt(analysis, history);
+      jobId = await createVideoJob(bridge, prompt, SYSTEM_PROMPT, 'opus', run.abort.signal);
+      await setAnalysisJob(id, jobId);
+      await uploadVideo(bridge, jobId, analysis.video_uri, run);
+    }
+
+    run.stage = 'job';
     notify();
-    const raw = await claudeVision(bridge, prompt, images, SYSTEM_PROMPT, 'opus', abort.signal);
-    const result = parseResult(raw);
+    const job = await pollJob(bridge, jobId, run);
+    const result = parseResult(job.result ?? '');
 
-    await completeAnalysis(id, result);
-    await FileSystem.deleteAsync(analysis.frames_dir, { idempotent: true }).catch(() => {});
+    let thumbUri: string | null = null;
+    if (job.thumb) {
+      thumbUri = `${ROOT_DIR}thumb_${id}.jpg`;
+      await FileSystem.writeAsStringAsync(thumbUri, job.thumb, { encoding: FileSystem.EncodingType.Base64 })
+        .catch(() => { thumbUri = null; });
+    }
+    await completeAnalysis(id, result, thumbUri);
+    if (analysis.video_uri) await FileSystem.deleteAsync(analysis.video_uri, { idempotent: true }).catch(() => {});
   } catch (e: any) {
-    if (abort.signal.aborted || e instanceof CancelledError) {
+    if (run.abort.signal.aborted || e instanceof CancelledError) {
+      if (jobId) await cancelVideoJob(bridge, jobId);
       const a = await getAnalysis(id);
       if (a) await removeAnalysisFiles(a);
       await deleteAnalysis(id);
     } else {
-      await failAnalysis(id, e?.message ?? String(e));
+      await failAnalysis(id, e?.message ?? String(e), e instanceof BridgeUnreachableError);
     }
   } finally {
     running.delete(id);
@@ -222,31 +240,39 @@ export async function runAnalysis(bridge: BridgeConfig, id: string): Promise<voi
 }
 
 export async function removeAnalysisFiles(a: TechniqueAnalysis): Promise<void> {
-  if (a.frames_dir) await FileSystem.deleteAsync(a.frames_dir, { idempotent: true }).catch(() => {});
+  if (a.video_uri) await FileSystem.deleteAsync(a.video_uri, { idempotent: true }).catch(() => {});
   if (a.thumb_uri) await FileSystem.deleteAsync(a.thumb_uri, { idempotent: true }).catch(() => {});
 }
 
 // ── Промпт ──────────────────────────────────────────────────────────────────
 
-const SYSTEM_PROMPT = `Ты — опытный тренер по силовым тренировкам и биомеханике. Тебе присылают кадры из видео одного подхода упражнения: кадры идут равномерно по времени, у каждого есть номер и отметка времени.
+const SYSTEM_PROMPT = `Ты — опытный тренер по силовым тренировкам и биомеханике. В текущей папке лежит видео одного подхода: ./video.mp4 (расширение может не совпадать с форматом — ffmpeg разберётся). Тебе нужно самому нарезать кадры и разобрать технику.
 
-Задача — разобрать технику:
-- Опирайся только на то, что видно на кадрах, и ссылайся на номера кадров. Не выдумывай.
-- Если ракурс, освещение или обрезка кадра не позволяют оценить какой-то аспект — честно напиши об этом в "limitations", а не угадывай.
-- Учитывай, что между кадрами есть пропуски — не делай выводов о скорости там, где их не видно.
-- Подсказки ("cue") — короткие, телесные, выполнимые прямо в следующем подходе.
+Инструменты: только ffprobe, ffmpeg и чтение файлов (Read). Кадры сохраняй только в ./frames/ (папка уже есть). Не используй перенаправления (>, 2>), пайпы и другие команды — их запуск запрещён; для тишины используй -loglevel error.
+
+Как работать:
+1. ffprobe — длительность, fps, разрешение, поворот.
+2. Обзорная нарезка: ~1 кадр в секунду (не больше 30), с уменьшением до 768 px по длинной стороне, например:
+   ffmpeg -loglevel error -i video.mp4 -vf "fps=1,scale='if(gt(iw,ih),768,-2)':'if(gt(iw,ih),-2,768)'" -q:v 4 frames/o_%03d.jpg
+   В имени кадра o_NNN номер = секунда+1. Посмотри обзорные кадры и найди повторения и ключевые фазы.
+3. Плотная нарезка: для 1–2 характерных повторений (и для момента, где техника хуже всего) нарежь 6–10 кадров в секунду на отрезке нужной длины через -ss/-t, с отдельным префиксом. Посмотри их.
+4. Всего просмотри не больше 60 кадров. Если ракурс не позволяет что-то оценить — не угадывай.
+
+Разбор:
+- Опирайся только на то, что видно, и указывай время в секундах (например «на 12.5 с»).
+- Подсказки ("cue") — короткие, телесные, выполнимые в следующем подходе.
 
 Сравнение с прошлыми разборами (если они есть):
-- Для каждой прошлой ошибки реши: она исправлена → добавь её название в "fixed"; она всё ещё есть → добавь в "issues" со "status": "persisting" и тем же названием; с этого ракурса её не оценить → упомяни в "limitations" и НЕ считай исправленной.
-- Ошибки, которых раньше не было, — "status": "new".
-- В "progress" одним-двумя предложениями: стало лучше, хуже или так же по сравнению с прошлыми разборами. Если разборов не было — пустая строка.
+- Прошлая ошибка исправлена → её название в "fixed"; всё ещё есть → в "issues" со "status": "persisting" и тем же названием; с этого ракурса не оценить → упомяни в "limitations" и НЕ считай исправленной.
+- Новые ошибки — "status": "new".
+- В "progress" одним-двумя предложениями: стало лучше, хуже или так же. Если разборов не было — пустая строка.
 
-Пиши по-русски. Ответ — только JSON без markdown и текста вокруг:
+Пиши по-русски. Последнее сообщение — только JSON без markdown и текста вокруг:
 {
   "verdict": "итог одним предложением",
   "score": 1-10,
   "issues": [
-    { "title": "короткое название ошибки", "severity": "high|medium|low", "status": "new|persisting", "details": "что видно, на каких кадрах", "cue": "как исправить" }
+    { "title": "короткое название ошибки", "severity": "high|medium|low", "status": "new|persisting", "details": "что видно и на какой секунде", "cue": "как исправить" }
   ],
   "fixed": ["название прошлой ошибки"],
   "good": ["что получается хорошо"],
@@ -255,8 +281,8 @@ const SYSTEM_PROMPT = `Ты — опытный тренер по силовым 
 }
 severity: high — риск травмы или сильно крадёт эффективность; medium — заметная ошибка; low — шлифовка.`;
 
-async function buildPrompt(a: TechniqueAnalysis, history: TechniqueAnalysis[], frameCount: number): Promise<string> {
-  const parts: string[] = [`Упражнение: ${a.exercise_name}`, `Кадров: ${frameCount}`];
+async function buildPrompt(a: TechniqueAnalysis, history: TechniqueAnalysis[]): Promise<string> {
+  const parts: string[] = [`Упражнение: ${a.exercise_name}`];
   if (a.note) parts.push(`Комментарий атлета к видео: ${a.note}`);
 
   const [last] = await getExerciseHistory(a.exercise_name, 1);
@@ -281,7 +307,7 @@ async function buildPrompt(a: TechniqueAnalysis, history: TechniqueAnalysis[], f
     parts.push('Прошлых разборов этого упражнения нет — это первый.');
   }
 
-  parts.push('Разбери технику на присланных кадрах и верни JSON.');
+  parts.push('Нарежь видео ./video.mp4, разбери технику и верни JSON.');
   return parts.join('\n\n');
 }
 
@@ -317,10 +343,6 @@ function parseResult(raw: string): TechniqueResult {
     limitations: String(data.limitations ?? ''),
     progress: String(data.progress ?? ''),
   };
-}
-
-function formatSec(ms: number | undefined): string {
-  return `${((ms ?? 0) / 1000).toFixed(1)} с`;
 }
 
 function formatDate(ts: number): string {

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   View, Text, StyleSheet, ScrollView, TouchableOpacity, TextInput, Image,
   ActivityIndicator, Alert,
@@ -12,11 +12,8 @@ import {
   getRunInfo, cancelAnalysis,
 } from '../../services/technique';
 import {
-  TechniqueAnalysis, TechniqueIssue, getAnalyses, deleteAnalysis, failAnalysis,
+  TechniqueAnalysis, TechniqueIssue, getAnalyses, deleteAnalysis,
 } from '../../db/technique';
-
-// Разбор, который «висит» дольше этого, считаем прерванным (приложение выгрузили во время запроса)
-const STALE_PENDING_MS = 12 * 60 * 1000;
 
 const SEVERITY_LABEL: Record<TechniqueIssue['severity'], string> = {
   high: 'важно', medium: 'заметно', low: 'мелочь',
@@ -37,24 +34,25 @@ export function TechniqueScreen({ route }: Props) {
   const [items, setItems] = useState<TechniqueAnalysis[]>([]);
   const [loading, setLoading] = useState(true);
   const [note, setNote] = useState('');
-  const [extracting, setExtracting] = useState<{ done: number; total: number } | null>(null);
+  const [preparing, setPreparing] = useState(false);
   // null — раскрыт самый свежий разбор
   const [expanded, setExpanded] = useState<string | null>(null);
-  const extractAbort = useRef<AbortController | null>(null);
 
   const load = useCallback(async () => {
     const list = await getAnalyses(exerciseName);
-    // Прерванные запросы (процесс убит) переводим в ошибку, чтобы можно было повторить
-    for (const a of list) {
-      if (a.status === 'pending' && !isAnalysisRunning(a.id) && Date.now() - a.created_at > STALE_PENDING_MS) {
-        a.status = 'error';
-        a.error = 'Анализ прервался — приложение было закрыто';
-        await failAnalysis(a.id, a.error);
-      }
-    }
     setItems(list);
     setLoading(false);
   }, [exerciseName]);
+
+  // Разборы, начатые до перезапуска приложения: задача на мосте могла продолжаться — подхватываем
+  useEffect(() => {
+    if (!isBridgeConfigured(settings.bridge)) return;
+    getAnalyses(exerciseName).then(list => {
+      for (const a of list) {
+        if (a.status === 'pending' && !isAnalysisRunning(a.id)) runAnalysis(settings.bridge, a.id);
+      }
+    });
+  }, [exerciseName, settings.bridge]);
 
   useEffect(() => {
     load();
@@ -78,31 +76,19 @@ export function TechniqueScreen({ route }: Props) {
     try {
       const video = await pickVideo();
       if (!video) return;
-      const abort = new AbortController();
-      extractAbort.current = abort;
-      setExtracting({ done: 0, total: 1 });
-      const id = await startAnalysis(settings.bridge, exerciseName, video, note, (done, total) => {
-        if (!abort.signal.aborted) setExtracting({ done, total });
-      }, abort.signal);
-      if (id) {
-        setNote('');
-        setExpanded(id);
-      }
+      setPreparing(true);
+      const id = await startAnalysis(settings.bridge, exerciseName, video, note);
+      setNote('');
+      setExpanded(id);
     } catch (e: any) {
-      if (!extractAbort.current?.signal.aborted) Alert.alert('Ошибка', e?.message ?? String(e));
+      Alert.alert('Ошибка', e?.message ?? String(e));
     } finally {
-      extractAbort.current = null;
-      setExtracting(null);
+      setPreparing(false);
     }
   };
 
-  const cancelExtract = () => {
-    extractAbort.current?.abort();
-    setExtracting(null);
-  };
-
   const cancelPending = (a: TechniqueAnalysis) => {
-    Alert.alert('Отменить разбор?', 'Запрос к тренеру будет остановлен, видео придётся загрузить заново.', [
+    Alert.alert('Отменить разбор?', 'Тренер остановится, видео придётся загрузить заново.', [
       { text: 'Нет', style: 'cancel' },
       {
         text: 'Отменить разбор', style: 'destructive',
@@ -143,8 +129,9 @@ export function TechniqueScreen({ route }: Props) {
       <View style={s.uploadCard}>
         <Text style={s.uploadTitle}>Разбор техники по видео</Text>
         <Text style={s.uploadHint}>
-          Один подход, всё тело в кадре, лучше сбоку или под 45°. Тренер сравнит с прошлыми разборами
-          и скажет, что исправлено, а что появилось нового.
+          Один подход, всё тело в кадре, лучше сбоку или под 45°. Тренер сам нарежет кадры, рассмотрит
+          ключевые моменты, сравнит с прошлыми разборами и скажет, что исправлено, а что появилось нового.
+          Можно сворачивать приложение — разбор идёт на мосте.
         </Text>
         <TextInput
           style={s.noteInput}
@@ -153,20 +140,18 @@ export function TechniqueScreen({ route }: Props) {
           placeholder="Комментарий (необязательно): 3-й подход, 100 кг, тянуло поясницу"
           placeholderTextColor={colors.text4}
           multiline
-          editable={!extracting}
+          editable={!preparing}
         />
         <TouchableOpacity
-          style={[s.uploadBtn, (!!extracting || !bridgeReady) && s.uploadBtnOff]}
+          style={[s.uploadBtn, (preparing || !bridgeReady) && s.uploadBtnOff]}
           onPress={upload}
-          disabled={!!extracting}
+          disabled={preparing}
           activeOpacity={0.85}
         >
-          {extracting ? (
+          {preparing ? (
             <>
               <ActivityIndicator color="#fff" size="small" />
-              <Text style={s.uploadBtnText}>
-                {extracting.total > 1 ? `Нарезаю кадры ${extracting.done}/${extracting.total}` : 'Готовлю видео…'}
-              </Text>
+              <Text style={s.uploadBtnText}>Готовлю видео…</Text>
             </>
           ) : (
             <>
@@ -175,12 +160,6 @@ export function TechniqueScreen({ route }: Props) {
             </>
           )}
         </TouchableOpacity>
-        {extracting && (
-          <TouchableOpacity style={s.cancelBtn} onPress={cancelExtract}>
-            <Icon name="close" size={14} color={colors.text3} />
-            <Text style={s.cancelText}>Отменить</Text>
-          </TouchableOpacity>
-        )}
         {!bridgeReady && (
           <Text style={s.warn}>Claude не подключён — настрой мост в Настройках.</Text>
         )}
@@ -285,7 +264,7 @@ function AnalysisCard({ a, open, onToggle, onRetry, onDelete, onCancel, s, color
 
       {a.status === 'error' && (
         <View style={s.actionsRow}>
-          {a.frames_dir && (
+          {(a.video_uri || a.job_id) && (
             <TouchableOpacity style={s.retryBtn} onPress={onRetry}>
               <Icon name="rotate" size={14} color={colors.text} />
               <Text style={s.retryText}>Повторить</Text>
@@ -370,10 +349,13 @@ function AnalysisCard({ a, open, onToggle, onRetry, onDelete, onCancel, s, color
 function pendingText(a: TechniqueAnalysis): string {
   const run = getRunInfo(a.id);
   if (!run) return 'Ожидает…';
-  if (!run.frames) return 'Готовлю кадры…';
   const secs = Math.floor((Date.now() - run.startedAt) / 1000);
-  const mb = (run.bytes / 1024 / 1024).toFixed(1);
-  return `Тренер смотрит ${run.frames} кадров (${mb} МБ) · ${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`;
+  const time = `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`;
+  if (run.stage === 'upload') return `Загружаю видео на мост ${Math.round(run.uploadProgress * 100)}% · ${time}`;
+  const job = run.job;
+  if (!job) return `Тренер работает · ${time}`;
+  const frames = job.framesViewed ? ` · кадров ${job.framesViewed}` : '';
+  return `${job.activity ?? 'Тренер работает'}${frames} · ${time}`;
 }
 
 function scoreColor(score: number, c: Colors): string {
@@ -404,11 +386,6 @@ const makeStyles = (c: Colors) => StyleSheet.create({
   },
   uploadBtnOff: { opacity: 0.5 },
   uploadBtnText: { color: '#fff', fontWeight: '800', fontSize: 15 },
-  cancelBtn: {
-    flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6,
-    backgroundColor: c.surface2, borderRadius: 12, padding: 12,
-  },
-  cancelText: { color: c.text3, fontWeight: '700', fontSize: 14 },
   warn: { fontSize: 12, color: c.rateForgot, fontWeight: '600' },
 
   sectionTitle: { fontSize: 13, fontWeight: '800', color: c.text2, letterSpacing: 0.5, textTransform: 'uppercase', marginTop: 4 },

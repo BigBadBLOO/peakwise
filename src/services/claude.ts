@@ -106,30 +106,58 @@ export async function claudeChat(
 export const OUTDATED_BRIDGE =
   'Мост устарел и не умеет разбирать видео. Обнови скрипт моста (git pull) и перезапусти его.';
 
-export interface VisionImage {
-  label: string;      // подпись перед картинкой, например «Кадр 3 — 1.4 с»
-  base64: string;     // JPEG
+// ── Фоновые задачи (разбор видео) ───────────────────────────────────────────
+
+export interface VideoJob {
+  id: string;
+  status: 'uploading' | 'running' | 'done' | 'error';
+  activity?: string;
+  framesViewed?: number;
+  elapsedMs?: number;
+  result?: string;
+  error?: string;
+  thumb?: string | null;   // jpeg base64
 }
 
-// Запрос с картинками: мост передаёт их в Claude Code через stream-json.
-export async function claudeVision(
-  bridge: BridgeConfig,
-  prompt: string,
-  images: VisionImage[],
-  systemPrompt?: string,
-  model: 'haiku' | 'sonnet' | 'opus' = 'opus',
+export class JobNotFoundError extends Error {
+  constructor(msg: string) { super(msg); this.name = 'JobNotFoundError'; }
+}
+
+export async function createVideoJob(
+  bridge: BridgeConfig, prompt: string, systemPrompt: string, model: 'haiku' | 'sonnet' | 'opus',
   cancel?: AbortSignal,
 ): Promise<string> {
   try {
-    const data = await request(bridge, '/vision', {
+    const data = await request(bridge, '/video-jobs', {
       method: 'POST',
-      body: JSON.stringify({ system: systemPrompt, prompt, model, images }),
-    }, 10 * 60 * 1000, cancel);
-    return String(data.text ?? '');
+      body: JSON.stringify({ system: systemPrompt, prompt, model }),
+    }, 60 * 1000, cancel);
+    return String(data.id);
   } catch (e: any) {
     if (e?.message === 'Not found') throw new Error(OUTDATED_BRIDGE);
     throw e;
   }
+}
+
+export function videoUploadUrl(bridge: BridgeConfig, jobId: string): string {
+  return endpoint(bridge, `/video-jobs/${jobId}/video`);
+}
+
+export function bridgeAuthHeaders(bridge: BridgeConfig): Record<string, string> {
+  return { authorization: `Bearer ${bridge.token.trim()}` };
+}
+
+export async function getVideoJob(bridge: BridgeConfig, jobId: string, cancel?: AbortSignal): Promise<VideoJob> {
+  try {
+    return await request(bridge, `/video-jobs/${jobId}`, {}, 30 * 1000, cancel);
+  } catch (e: any) {
+    if (/не найдена/.test(e?.message ?? '')) throw new JobNotFoundError(e.message);
+    throw e;
+  }
+}
+
+export async function cancelVideoJob(bridge: BridgeConfig, jobId: string): Promise<void> {
+  await request(bridge, `/video-jobs/${jobId}`, { method: 'DELETE' }, 15 * 1000).catch(() => {});
 }
 
 export interface ChatMessage {
