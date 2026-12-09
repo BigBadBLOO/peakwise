@@ -33,6 +33,7 @@ const JOB_KEEP_MS = 60 * 60 * 1000;          // сколько держим го
 const UPLOAD_WAIT_MS = 15 * 60 * 1000;       // сколько ждём загрузку видео
 const JOB_MAX_TURNS = '80';
 const FFMPEG = process.env.FFMPEG_BIN ?? 'ffmpeg';
+const FFPROBE = process.env.FFPROBE_BIN ?? 'ffprobe';
 
 const tokenFile = path.join(os.homedir(), '.config', 'peakwise', 'bridge-token');
 
@@ -129,9 +130,11 @@ async function health(probe) {
 }
 
 // ── Разбор видео ─────────────────────────────────────────────────────────────
-// Claude Code получает видео файлом и сам режет его ffmpeg-ом: сначала обзорно,
-// потом плотно вокруг ключевых моментов. Разрешены только ffmpeg/ffprobe и чтение
-// файлов, писать можно только внутри папки задачи.
+// Мост сам режет видео ffmpeg-ом на плотную сетку кадров (5 кадров/с, для длинных
+// видео реже) и передаёт Claude Code их список: обзорные кадры на целых секундах и
+// плотные вокруг любых моментов. Claude только читает кадры (Read) — запускать
+// команды ему не нужно: в организациях с allowManagedPermissionRulesOnly флаг
+// --allowedTools игнорируется, и любая команда в --print упирается в подтверждение.
 
 const jobs = new Map();
 
@@ -144,9 +147,7 @@ function videoJobArgs(system, model) {
   const args = [
     '--print',
     '--output-format', 'stream-json', '--verbose',
-    '--tools', 'Bash,Read',
-    '--allowedTools', 'Bash(ffmpeg:*)', 'Bash(ffprobe:*)', 'Read',
-    '--permission-mode', 'acceptEdits',
+    '--tools', 'Read',
     '--max-turns', JOB_MAX_TURNS,
     '--setting-sources', '',
     '--mcp-config', '{"mcpServers":{}}',
@@ -187,11 +188,75 @@ function makeThumb(job) {
   try { return fs.readFileSync(out).toString('base64'); } catch { return null; }
 }
 
-function startJob(job) {
+const MAX_FRAMES = 360;
+const FRAME_STEPS = [0.2, 0.5, 1, 2];        // шаг плотной сетки, с; имена кадров точные до 0.1 с
+const OVERVIEW_MAX = 30;
+
+function probeDuration(file) {
+  const r = spawnSync(FFPROBE, ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', file], { encoding: 'utf8' });
+  const d = parseFloat(r.stdout);
+  return Number.isFinite(d) && d > 0 ? d : null;
+}
+
+const frameName = t => `f_${t.toFixed(1).padStart(5, '0')}.jpg`;
+
+// Режет всё видео одной сеткой кадров в ./frames/ и возвращает их описание для промпта.
+function extractFrames(job) {
+  return new Promise((resolve, reject) => {
+    const duration = probeDuration(job.videoPath);
+    const step = FRAME_STEPS.find(s => !duration || duration / s <= MAX_FRAMES) ?? Math.ceil(duration / MAX_FRAMES);
+    const framesDir = path.join(job.dir, 'frames');
+    const child = spawn(FFMPEG, [
+      '-loglevel', 'error', '-i', job.videoPath,
+      '-vf', `fps=${1 / step},scale='if(gt(iw,ih),768,-2)':'if(gt(iw,ih),-2,768)'`,
+      '-frames:v', String(MAX_FRAMES), '-q:v', '4', path.join(framesDir, 'raw_%05d.jpg'),
+    ]);
+    job.child = child;
+    let stderr = '';
+    child.stderr.on('data', d => { stderr += d; });
+    child.on('error', reject);
+    child.on('close', code => {
+      job.child = null;
+      const raw = fs.readdirSync(framesDir).filter(f => f.startsWith('raw_')).sort();
+      if (code !== 0 || !raw.length) return reject(new Error(`ffmpeg не смог нарезать кадры: ${stderr.trim() || 'код ' + code}`.slice(0, 400)));
+      const times = raw.map((f, i) => {
+        const t = Math.round(i * step * 10) / 10;
+        fs.renameSync(path.join(framesDir, f), path.join(framesDir, frameName(t)));
+        return t;
+      });
+      resolve({ duration, step, times });
+    });
+  });
+}
+
+function framesNote({ duration, step, times }) {
+  const last = times[times.length - 1];
+  const whole = times.filter(t => Number.isInteger(t));
+  const every = Math.max(1, Math.ceil(whole.length / OVERVIEW_MAX));
+  const overview = whole.filter((_, i) => i % every === 0).map(t => `frames/${frameName(t)}`);
+  return `[Сообщение моста] Видео уже нарезано на кадры — запускать ffmpeg/ffprobe и любые команды не нужно и нельзя, доступно только чтение файлов (Read). Если в инструкциях выше сказано резать видео самому — пропусти это, кадры ниже.
+Видео: ${duration ? duration.toFixed(1) + ' с' : 'длительность неизвестна'}. Кадры (до 768 px): frames/f_SSS.S.jpg, где SSS.S — время в секундах; шаг ${step} с, от ${frameName(0)} до ${frameName(last)}, всего ${times.length}.
+Обзор (смотри сначала): ${overview.join(', ')}
+Потом открой плотные кадры вокруг 1–2 характерных повторений и момента, где техника хуже всего (например frames/${frameName(Math.min(last, Math.round(12.4 / step) * step))}). Всего не больше 60 кадров.
+
+`;
+}
+
+async function startJob(job) {
   job.status = 'running';
   job.startedAt = Date.now();
-  job.activity = 'Запускаю тренера';
+  job.activity = 'Нарезает кадры';
   job.thumb = makeThumb(job);
+
+  let note;
+  try {
+    note = framesNote(await extractFrames(job));
+  } catch (e) {
+    if (job.status === 'running') finishJob(job, { status: 'error', error: e instanceof Error ? e.message : String(e) });
+    return;
+  }
+  if (job.status !== 'running') return; // отменили, пока резали
+  job.activity = 'Запускаю тренера';
 
   const child = spawn(CLAUDE, videoJobArgs(job.system, job.model), { env: childEnv, cwd: job.dir });
   job.child = child;
@@ -214,10 +279,7 @@ function startJob(job) {
       if (ev.type === 'assistant') {
         for (const c of ev.message?.content ?? []) {
           if (c.type !== 'tool_use') continue;
-          const cmd = String(c.input?.command ?? '');
           if (c.name === 'Read') { job.framesViewed++; job.activity = 'Смотрит кадры'; }
-          else if (/^\s*ffprobe/.test(cmd)) job.activity = 'Изучает видео';
-          else if (/^\s*ffmpeg/.test(cmd)) job.activity = job.framesViewed ? 'Дорезает ключевые моменты' : 'Нарезает кадры';
         }
       } else if (ev.type === 'result') {
         final = ev;
@@ -235,7 +297,7 @@ function startJob(job) {
     if (final && !final.is_error && code === 0) finishJob(job, { status: 'done', result: String(final.result ?? '') });
     else finishJob(job, { status: 'error', error: (final?.result || stderr || `claude завершился с кодом ${code}`).trim().slice(0, 500) });
   });
-  child.stdin.end(job.prompt);
+  child.stdin.end(note + job.prompt);
 }
 
 function cancelJob(job) {
