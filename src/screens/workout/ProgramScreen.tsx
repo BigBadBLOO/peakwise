@@ -12,6 +12,7 @@ import {
   getExercises, createSession, exportProgramData, updateProgramPlan, ImportProgram,
   getActiveSession, closeAbandonedSession,
 } from '../../db/workout';
+import { syncHealth } from '../../services/health';
 
 const WEEKDAYS = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'];
 
@@ -48,6 +49,7 @@ export function ProgramScreen({ navigation, route }: Props) {
 
   const handleExport = useCallback(async () => {
     try {
+      await syncHealth(true);
       const data = await exportProgramData(programId);
       await Share.share({ message: JSON.stringify(data, null, 2), title: 'peakwise_program.json' });
     } catch {

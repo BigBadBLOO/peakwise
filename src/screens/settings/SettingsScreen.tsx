@@ -6,6 +6,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { ModuleConfig, useSettings } from '../../context/SettingsContext';
 import { useTheme, Colors } from '../../context/ThemeContext';
 import { Icon } from '../../components/Icon';
+import { HealthConnectCard } from '../../components/HealthConnectCard';
 import { APP_VERSION, APP_BUILD } from '../../constants/version';
 import { useUserStats } from '../../hooks/useUserStats';
 import {
@@ -183,6 +184,10 @@ export function SettingsScreen() {
             </TouchableOpacity>
           )}
         </View>
+
+        {/* Часы и весы */}
+        <Text style={s.sectionTitle}>Здоровье</Text>
+        <HealthConnectCard />
 
         {/* Appearance */}
         <Text style={s.sectionTitle}>Внешний вид</Text>

@@ -19,6 +19,9 @@ import { ActiveWorkoutScreen } from './ActiveWorkoutScreen';
 import { ExerciseHistoryScreen } from './ExerciseHistoryScreen';
 import { ProgramCoachScreen } from './ProgramCoachScreen';
 import { TechniqueScreen } from './TechniqueScreen';
+import { BodyScreen } from './BodyScreen';
+import { BodyMeasurement, getBodyMeasurements } from '../../db/body';
+import { syncHealth } from '../../services/health';
 
 export type WorkoutParamList = {
   Programs: undefined;
@@ -28,6 +31,7 @@ export type WorkoutParamList = {
   ProgramCoach: { programId?: string; programName?: string } | undefined;
   ExerciseHistory: { exerciseName: string };
   Technique: { exerciseName: string };
+  Body: undefined;
 };
 
 // Авто-возврат в незавершённую тренировку делаем один раз за запуск приложения
@@ -76,6 +80,7 @@ export function WorkoutScreen() {
         component={TechniqueScreen}
         options={({ route }) => ({ title: `Техника · ${(route.params as any).exerciseName}` })}
       />
+      <Stack.Screen name="Body" component={BodyScreen} options={{ title: 'Вес и состав тела' }} />
     </Stack.Navigator>
   );
 }
@@ -92,6 +97,7 @@ function ProgramsListScreen({ navigation }: any) {
   const [newName, setNewName] = useState('');
   const [newDesc, setNewDesc] = useState('');
   const [active, setActive] = useState<WorkoutSession | null>(null);
+  const [body, setBody] = useState<BodyMeasurement | null>(null);
   const loadedOnce = useRef(false);
 
   const resume = useCallback((session: WorkoutSession) => {
@@ -112,6 +118,9 @@ function ProgramsListScreen({ navigation }: any) {
       const sm: typeof statsMap = {};
       await Promise.all(list.map(async p => { sm[p.id] = await getProgramStats(p.id); }));
       setStatsMap(sm);
+      const loadBody = async () => setBody((await getBodyMeasurements(1))[0] ?? null);
+      await loadBody();
+      syncHealth().then(loadBody).catch(() => {});
     } finally {
       loadedOnce.current = true;
       setLoading(false);
@@ -166,8 +175,8 @@ function ProgramsListScreen({ navigation }: any) {
         data={programs}
         keyExtractor={p => p.id}
         contentContainerStyle={s.list}
-        ListHeaderComponent={active ? (
-          <TouchableOpacity style={s.resumeCard} onPress={() => resume(active)} activeOpacity={0.85}>
+        ListHeaderComponent={<>
+          {active && <TouchableOpacity style={s.resumeCard} onPress={() => resume(active)} activeOpacity={0.85}>
             <View style={s.resumeIcon}>
               <Icon name="play" size={16} color="#fff" />
             </View>
@@ -176,8 +185,26 @@ function ProgramsListScreen({ navigation }: any) {
               <Text style={s.resumeSub}>{active.day_name} · начата в {formatTime(active.started_at)}</Text>
             </View>
             <Text style={s.resumeAction}>Продолжить</Text>
+          </TouchableOpacity>}
+          <TouchableOpacity
+            style={[s.card, weighInDue(body) && s.cardDue]}
+            onPress={() => navigation.navigate('Body')}
+            activeOpacity={0.8}
+          >
+            <View style={s.cardIcon}>
+              <Icon name="body" size={20} color={colors.mint} strokeWidth={1.8} />
+            </View>
+            <View style={s.cardInfo}>
+              <Text style={s.cardName}>{weighInDue(body) ? 'Пора взвеситься' : 'Вес и состав тела'}</Text>
+              <Text style={s.cardMeta}>
+                {body?.weight != null
+                  ? `${body.weight.toLocaleString('ru-RU')} кг${body.body_fat != null ? ` · жир ${body.body_fat.toLocaleString('ru-RU')}%` : ''} · ${formatDate(new Date(body.measured_at).toISOString())}`
+                  : 'Раз в неделю — тренер увидит, за счёт чего меняется вес'}
+              </Text>
+            </View>
+            <Icon name="chevron-right" size={18} color={colors.text4} />
           </TouchableOpacity>
-        ) : undefined}
+        </>}
         ListEmptyComponent={
           <View style={s.empty}>
             <Icon name="dumbbell" size={40} color={colors.text4} strokeWidth={1.5} />
@@ -272,6 +299,15 @@ function ProgramsListScreen({ navigation }: any) {
   );
 }
 
+// Взвешиваемся в конце недели: напоминаем в выходные, если на этой неделе замера не было,
+// а в будни — только если пропустили прошлую.
+function weighInDue(last: BodyMeasurement | null): boolean {
+  if (!last) return false;
+  const days = (Date.now() - last.measured_at) / 86400000;
+  const weekday = new Date().getDay();
+  return days >= 8 || ((weekday === 0 || weekday === 6) && days >= 5);
+}
+
 function formatTime(ts: number): string {
   return new Date(ts).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
 }
@@ -314,6 +350,7 @@ const makeStyles = (c: Colors) => StyleSheet.create({
     backgroundColor: c.surface, borderRadius: 16, padding: 16,
     marginBottom: 10, borderWidth: 1, borderColor: c.border,
   },
+  cardDue: { borderColor: c.mint, borderWidth: 1.5 },
   cardIcon: {
     width: 44, height: 44, borderRadius: 12,
     backgroundColor: c.mintSoft,

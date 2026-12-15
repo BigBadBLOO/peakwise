@@ -9,6 +9,7 @@ import { useTheme, Colors } from '../../context/ThemeContext';
 import { useSettings } from '../../context/SettingsContext';
 import { Icon } from '../../components/Icon';
 import { isBridgeConfigured } from '../../services/claude';
+import { syncHealth } from '../../services/health';
 import {
   CoachMode, COACH_GREETING, ADJUST_REQUEST, coachReply,
 } from '../../services/programCoach';
@@ -57,6 +58,7 @@ export function ProgramCoachScreen({ navigation, route }: Props) {
     setError(null);
     try {
       if (mode === 'adjust' && !dataRef.current) {
+        await syncHealth(true);   // свежий пульс и взвешивания
         dataRef.current = await exportProgramData(programId!);
       }
       const reply = await coachReply(

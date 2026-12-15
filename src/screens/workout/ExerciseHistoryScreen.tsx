@@ -185,6 +185,7 @@ export function ExerciseHistoryScreen({ navigation, route }: Props) {
                   <Text style={[s.stCol, s.stReps]}>Повт</Text>
                   <Text style={[s.stCol, s.stWeight]}>Вес</Text>
                   <Text style={[s.stCol, { flex: 1 }]}>Объём</Text>
+                  {entry.sets.some(x => x.hr_max != null) && <Text style={[s.stCol, s.stHr]}>Пульс</Text>}
                   <Text style={[s.stCol, s.stFeeling]}>Ощущ.</Text>
                 </View>
                 {entry.sets.map(set => (
@@ -195,6 +196,12 @@ export function ExerciseHistoryScreen({ navigation, route }: Props) {
                     <Text style={[s.stCell, { flex: 1 }]}>
                       {set.reps && set.weight ? formatKg(set.reps * set.weight) : '—'}
                     </Text>
+                    {entry.sets.some(x => x.hr_max != null) && (
+                      <Text style={[s.stCell, s.stHr]}>
+                        {set.hr_max ?? '—'}
+                        {set.hr_recovery != null && set.hr_recovery > 0 && <Text style={s.stHrDrop}> ↓{set.hr_recovery}</Text>}
+                      </Text>
+                    )}
                     <View style={s.stFeeling}>
                       <View style={[s.feelingDot, { backgroundColor: FEELING_COLORS[set.feeling] + '25' }]}>
                         <Text style={[s.feelingDotText, { color: FEELING_COLORS[set.feeling] }]}>
@@ -204,6 +211,9 @@ export function ExerciseHistoryScreen({ navigation, route }: Props) {
                     </View>
                   </View>
                 ))}
+                {entry.sets.some(x => x.hr_recovery != null && x.hr_recovery > 0) && (
+                  <Text style={s.hrLegend}>Пульс: пик за подход, ↓ — упал за минуту отдыха</Text>
+                )}
               </View>
             </View>
           ))}
@@ -316,6 +326,9 @@ const makeStyles = (c: Colors) => StyleSheet.create({
   stNum: { width: 24 },
   stReps: { width: 48 },
   stWeight: { width: 56 },
+  stHr: { width: 68, textAlign: 'center' },
+  stHrDrop: { fontSize: 11, color: c.text3 },
+  hrLegend: { fontSize: 11, color: c.text4, marginTop: 6 },
   stFeeling: { width: 36, alignItems: 'center' },
   stRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 7, borderBottomWidth: 1, borderBottomColor: c.border + '50' },
   stCell: { fontSize: 13, color: c.text, fontWeight: '600' },

@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   View, Text, TouchableOpacity, StyleSheet, ScrollView, Modal, TextInput, Alert,
-  KeyboardAvoidingView, Platform,
+  KeyboardAvoidingView, Platform, AppState,
 } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -10,9 +10,10 @@ import { Icon } from '../../components/Icon';
 import {
   Exercise, PlannedSet, LoggedSet,
   getExercises, getPlannedSets, logSet, getSessionLogs,
-  finishSession, deleteSession, getSessionStats, SessionStats, upsertPlannedSet, getSession,
+  finishSession, deleteSession, getSessionStats, SessionStats, upsertPlannedSet, getSession, WorkoutSession,
 } from '../../db/workout';
 import { addXp } from '../../db/stats';
+import { getHealthStatus, syncHealth } from '../../services/health';
 
 const FEELING_LABELS = ['', 'Легко', 'Нормально', 'Тяжело'];
 const FEELING_COLORS = ['', '#3CA86E', '#EC8B2F', '#E0455A'];
@@ -90,6 +91,10 @@ export function ActiveWorkoutScreen({ navigation, route }: Props) {
   // Session complete
   const [sessionDone, setSessionDone] = useState(false);
   const [doneStats, setDoneStats] = useState<SessionStats | null>(null);
+
+  // Подключены ли часы: напоминаем запустить на них тренировку
+  const [watch, setWatch] = useState(false);
+  useEffect(() => { getHealthStatus().then(h => setWatch(h.watch)); }, []);
 
   // Restore start time and UI state after the app was killed in background
   useEffect(() => {
@@ -313,7 +318,7 @@ export function ActiveWorkoutScreen({ navigation, route }: Props) {
   };
 
   if (sessionDone && doneStats) {
-    return <SessionCompleteScreen stats={doneStats} dayName={dayName} programId={programId} elapsed={globalElapsed} navigation={navigation} colors={colors} s={s} fmtTime={fmtTime} />;
+    return <SessionCompleteScreen sessionId={sessionId} watch={watch} stats={doneStats} dayName={dayName} programId={programId} elapsed={globalElapsed} navigation={navigation} colors={colors} s={s} fmtTime={fmtTime} />;
   }
 
   return (
@@ -345,6 +350,14 @@ export function ActiveWorkoutScreen({ navigation, route }: Props) {
       </View>
 
       <ScrollView contentContainerStyle={s.content} showsVerticalScrollIndicator={false}>
+        {watch && Object.keys(loggedSets).length === 0 && (
+          <View style={s.watchHint}>
+            <Icon name="heart" size={16} color={colors.rateForgot} />
+            <Text style={s.watchHintText}>
+              Запусти силовую тренировку на часах — пульс привяжется к подходам. Записывай подход сразу после последнего повторения.
+            </Text>
+          </View>
+        )}
         {exercises.map((ex, idx) => {
           const sw = swStates[ex.id] ?? { startedAt: null, accumulated: 0, laps: [], lastLapAt: 0 };
           const swElapsed = getSwElapsed(ex.id);
@@ -619,8 +632,10 @@ export function ActiveWorkoutScreen({ navigation, route }: Props) {
 
 // ── Session Complete ────────────────────────────────────────────────────────
 function SessionCompleteScreen({
-  stats, dayName, programId, elapsed, navigation, colors, s, fmtTime,
+  sessionId, watch, stats, dayName, programId, elapsed, navigation, colors, s, fmtTime,
 }: {
+  sessionId: string;
+  watch: boolean;
   stats: SessionStats;
   dayName: string;
   programId: string;
@@ -630,6 +645,22 @@ function SessionCompleteScreen({
   s: any;
   fmtTime: (n: number) => string;
 }) {
+  const [session, setSession] = useState<WorkoutSession | null>(null);
+  const [syncing, setSyncing] = useState(false);
+  const syncHr = useCallback(async () => {
+    setSyncing(true);
+    await syncHealth(true);
+    setSession(await getSession(sessionId));
+    setSyncing(false);
+  }, [sessionId]);
+  // Часы отдают пульс не сразу: проверяем при открытии и каждый раз, когда вернулись в приложение
+  useEffect(() => {
+    if (!watch) return;
+    syncHr();
+    const sub = AppState.addEventListener('change', st => { if (st === 'active') syncHr(); });
+    return () => sub.remove();
+  }, [watch, syncHr]);
+
   return (
     <SafeAreaView style={[s.container, { justifyContent: 'center', padding: 24 }]} edges={['top']}>
       <View style={s.doneCard}>
@@ -660,6 +691,22 @@ function SessionCompleteScreen({
             <Text style={s.volumeLbl}>общий объём</Text>
           </View>
         )}
+
+        {watch && (session?.hr_avg != null ? (
+          <View style={s.hrBlock}>
+            <Icon name="heart" size={16} color={colors.rateForgot} />
+            <Text style={s.hrText}>Пульс: средний {session.hr_avg}, максимум {session.hr_max}</Text>
+          </View>
+        ) : (
+          <TouchableOpacity style={s.hrBlock} onPress={syncHr} disabled={syncing}>
+            <Icon name="heart" size={16} color={colors.text4} />
+            <Text style={s.hrText}>
+              {syncing
+                ? 'Жду пульс с часов…'
+                : 'Пульса пока нет. Заверши тренировку на часах, открой их приложение для синхронизации и нажми сюда.'}
+            </Text>
+          </TouchableOpacity>
+        ))}
 
         <TouchableOpacity
           style={[s.doneBtn, s.analyzeBtn]}
@@ -704,6 +751,12 @@ const makeStyles = (c: Colors) => StyleSheet.create({
   finishBtnText: { color: '#fff', fontWeight: '700', fontSize: 13 },
 
   content: { padding: 12, paddingBottom: 40 },
+
+  watchHint: {
+    flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: 12,
+    backgroundColor: c.surface, borderRadius: 12, borderWidth: 1, borderColor: c.border, padding: 12,
+  },
+  watchHintText: { flex: 1, fontSize: 13, color: c.text2, lineHeight: 18 },
 
   // Exercise card
   exCard: {
@@ -849,6 +902,11 @@ const makeStyles = (c: Colors) => StyleSheet.create({
   volumeBlock: { backgroundColor: c.mintSoft, borderRadius: 14, padding: 14, alignItems: 'center', width: '100%' },
   volumeNum: { fontSize: 24, fontWeight: '800', color: c.mint },
   volumeLbl: { fontSize: 12, color: c.mint, fontWeight: '600' },
+  hrBlock: {
+    flexDirection: 'row', alignItems: 'center', gap: 8, width: '100%',
+    backgroundColor: c.surface2, borderRadius: 12, padding: 12,
+  },
+  hrText: { flex: 1, fontSize: 13, fontWeight: '600', color: c.text2 },
   doneBtn: {
     backgroundColor: c.mint, borderRadius: 14, padding: 16,
     width: '100%', alignItems: 'center', marginTop: 8,

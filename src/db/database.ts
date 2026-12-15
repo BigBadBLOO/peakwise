@@ -148,6 +148,31 @@ async function init(): Promise<SQLite.SQLiteDatabase> {
     try { await database.execAsync(`ALTER TABLE workout_technique_analyses ADD COLUMN ${col};`); } catch {}
   }
 
+  // Пульс, сон и пульс покоя с часов (Health Connect), см. services/health.ts
+  for (const col of ['hr_avg', 'hr_max', 'sleep_minutes', 'resting_hr']) {
+    try { await database.execAsync(`ALTER TABLE workout_sessions ADD COLUMN ${col} INTEGER DEFAULT NULL;`); } catch {}
+  }
+  for (const col of ['hr_avg', 'hr_max', 'hr_before', 'hr_recovery']) {
+    try { await database.execAsync(`ALTER TABLE workout_logged_sets ADD COLUMN ${col} INTEGER DEFAULT NULL;`); } catch {}
+  }
+
+  await database.execAsync(`
+    CREATE TABLE IF NOT EXISTS body_measurements (
+      id TEXT PRIMARY KEY,
+      measured_at INTEGER NOT NULL,
+      source TEXT NOT NULL,
+      weight REAL DEFAULT NULL,
+      body_fat REAL DEFAULT NULL,
+      muscle_mass REAL DEFAULT NULL,
+      water REAL DEFAULT NULL,
+      bone_mass REAL DEFAULT NULL,
+      visceral_fat REAL DEFAULT NULL,
+      lean_mass REAL DEFAULT NULL,
+      bmr REAL DEFAULT NULL,
+      hidden INTEGER NOT NULL DEFAULT 0
+    );
+  `);
+
   await database.execAsync(`
     CREATE TABLE IF NOT EXISTS essay_sessions (
       id TEXT PRIMARY KEY,

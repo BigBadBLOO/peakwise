@@ -1,4 +1,6 @@
 import { getDb } from './database';
+import { ExportedBodyMeasurement, exportBodyMeasurements } from './body';
+import type { SetHr } from '../services/heartRate';
 
 export interface Program {
   id: string;
@@ -44,6 +46,11 @@ export interface WorkoutSession {
   duration_seconds: number | null;
   notes: string;
   created_at: number;
+  // с часов, null — данных нет
+  hr_avg: number | null;
+  hr_max: number | null;
+  sleep_minutes: number | null;
+  resting_hr: number | null;
 }
 
 export interface LoggedSet {
@@ -57,6 +64,11 @@ export interface LoggedSet {
   feeling: number;
   duration_seconds: number | null;
   logged_at: number;
+  // пульс с часов, null — данных нет
+  hr_avg: number | null;
+  hr_max: number | null;
+  hr_before: number | null;
+  hr_recovery: number | null;
 }
 
 export const FEELING_LABELS = ['', 'Легко', 'Нормально', 'Тяжело'] as const;
@@ -229,6 +241,7 @@ export async function createSession(
     id: uuid(), program_id: programId, day_id: dayId, day_name: dayName,
     date: today(), started_at: now, finished_at: null, duration_seconds: null,
     notes: '', created_at: now,
+    hr_avg: null, hr_max: null, sleep_minutes: null, resting_hr: null,
   };
   await db.runAsync(
     `INSERT INTO workout_sessions (id, program_id, day_id, day_name, date, started_at, finished_at, duration_seconds, notes, created_at)
@@ -337,6 +350,7 @@ export async function logSet(
     id: uuid(), session_id: sessionId, exercise_id: exerciseId, exercise_name: exerciseName,
     set_number: setNumber, reps, weight, feeling, duration_seconds: durationSeconds,
     logged_at: Date.now(),
+    hr_avg: null, hr_max: null, hr_before: null, hr_recovery: null,
   };
   await db.runAsync(
     `INSERT INTO workout_logged_sets (id, session_id, exercise_id, exercise_name, set_number, reps, weight, feeling, duration_seconds, logged_at)
@@ -358,6 +372,40 @@ export async function getSessionLogs(sessionId: string): Promise<LoggedSet[]> {
 export async function deleteLoggedSet(id: string): Promise<void> {
   const db = await getDb();
   await db.runAsync('DELETE FROM workout_logged_sets WHERE id = ?', id);
+}
+
+// ── Данные с часов ────────────────────────────────────────────────────────────
+
+// Часы отдают пульс с задержкой, иногда частями: свежие тренировки перечитываем,
+// старые — только пока по ним ничего не пришло.
+export async function getSessionsForHealthSync(since: number, freshSince: number): Promise<WorkoutSession[]> {
+  const db = await getDb();
+  return db.getAllAsync<WorkoutSession>(
+    `SELECT * FROM workout_sessions
+     WHERE finished_at IS NOT NULL AND started_at > ? AND (hr_avg IS NULL OR started_at > ?)
+     ORDER BY started_at DESC`,
+    since, freshSince,
+  );
+}
+
+export type SessionHealth = Pick<WorkoutSession, 'hr_avg' | 'hr_max' | 'sleep_minutes' | 'resting_hr'>;
+
+export async function saveSessionHealth(
+  sessionId: string, h: SessionHealth, sets: Map<string, SetHr> | null,
+): Promise<void> {
+  const db = await getDb();
+  await db.runAsync(
+    `UPDATE workout_sessions SET hr_avg = COALESCE(?, hr_avg), hr_max = COALESCE(?, hr_max),
+       sleep_minutes = COALESCE(?, sleep_minutes), resting_hr = COALESCE(?, resting_hr)
+     WHERE id = ?`,
+    h.hr_avg, h.hr_max, h.sleep_minutes, h.resting_hr, sessionId,
+  );
+  for (const [id, hr] of sets ?? []) {
+    await db.runAsync(
+      'UPDATE workout_logged_sets SET hr_avg = ?, hr_max = ?, hr_before = ?, hr_recovery = ? WHERE id = ?',
+      hr.avg, hr.max, hr.before, hr.recovery, id,
+    );
+  }
 }
 
 // ── Analytics ─────────────────────────────────────────────────────────────────
@@ -470,6 +518,11 @@ export interface HistorySetEntry {
   reps: number | null;
   weight: number | null;
   feeling: number;
+  // пульс с часов; полей нет, если данных не было
+  hr_avg?: number;
+  hr_max?: number;
+  hr_before?: number;
+  hr_drop_60s?: number;
 }
 
 export interface HistoryExerciseEntry {
@@ -481,6 +534,10 @@ export interface HistorySessionEntry {
   date: string;
   day_name: string;
   duration_minutes: number | null;
+  hr_avg?: number;
+  hr_max?: number;
+  resting_hr?: number;
+  sleep_hours?: number;
   exercises: HistoryExerciseEntry[];
 }
 
@@ -489,6 +546,8 @@ export interface WorkoutExport {
   exported_at: string;
   programs: ExportedProgram[];
   recent_history: HistorySessionEntry[];
+  observed_hr_max?: number;                       // максимум за все тренировки
+  body_composition?: ExportedBodyMeasurement[];   // свежие первыми
 }
 
 export interface ImportProgram {
@@ -551,16 +610,34 @@ async function buildHistory(programId: string | null): Promise<HistorySessionEnt
         reps: log.reps,
         weight: log.weight,
         feeling: log.feeling,
+        ...(log.hr_avg != null && { hr_avg: log.hr_avg }),
+        ...(log.hr_max != null && { hr_max: log.hr_max }),
+        ...(log.hr_before != null && { hr_before: log.hr_before }),
+        ...(log.hr_recovery != null && { hr_drop_60s: log.hr_recovery }),
       });
     }
     history.push({
       date: s.date,
       day_name: s.day_name,
       duration_minutes: s.duration_seconds != null ? Math.round(s.duration_seconds / 60) : null,
+      ...(s.hr_avg != null && { hr_avg: s.hr_avg }),
+      ...(s.hr_max != null && { hr_max: s.hr_max }),
+      ...(s.resting_hr != null && { resting_hr: s.resting_hr }),
+      ...(s.sleep_minutes != null && { sleep_hours: Math.round(s.sleep_minutes / 6) / 10 }),
       exercises: Array.from(exMap.entries()).map(([name, sets]) => ({ name, sets })),
     });
   }
   return history;
+}
+
+async function buildHealthExport(): Promise<Pick<WorkoutExport, 'observed_hr_max' | 'body_composition'>> {
+  const db = await getDb();
+  const row = await db.getFirstAsync<{ m: number | null }>('SELECT MAX(hr_max) as m FROM workout_sessions');
+  const body = await exportBodyMeasurements();
+  return {
+    ...(row?.m != null && { observed_hr_max: row.m }),
+    ...(body.length > 0 && { body_composition: body }),
+  };
 }
 
 export async function exportProgramData(programId: string): Promise<WorkoutExport> {
@@ -572,6 +649,7 @@ export async function exportProgramData(programId: string): Promise<WorkoutExpor
     exported_at: new Date().toISOString().slice(0, 10),
     programs: [await buildExportedProgram(prog)],
     recent_history: await buildHistory(programId),
+    ...(await buildHealthExport()),
   };
 }
 
@@ -582,6 +660,7 @@ export async function exportWorkoutData(): Promise<WorkoutExport> {
     exported_at: new Date().toISOString().slice(0, 10),
     programs: await Promise.all(programs.map(buildExportedProgram)),
     recent_history: await buildHistory(null),
+    ...(await buildHealthExport()),
   };
 }
 
