@@ -2,7 +2,9 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { View, Text, TouchableOpacity, StyleSheet, ActivityIndicator, Alert, AppState } from 'react-native';
 import { useTheme, Colors } from '../context/ThemeContext';
 import { Icon } from './Icon';
-import { HealthStatus, connectHealth, getHealthStatus, openHealthSettings, syncHealth } from '../services/health';
+import {
+  HealthReportRow, HealthStatus, connectHealth, getHealthReport, getHealthStatus, openHealthSettings, syncHealth,
+} from '../services/health';
 
 // Подключение часов и умных весов через Health Connect
 export function HealthConnectCard({ onSynced }: { onSynced?: () => void }) {
@@ -10,6 +12,7 @@ export function HealthConnectCard({ onSynced }: { onSynced?: () => void }) {
   const s = useMemo(() => makeStyles(colors), [colors]);
   const [status, setStatus] = useState<HealthStatus | null>(null);
   const [busy, setBusy] = useState(false);
+  const [report, setReport] = useState<HealthReportRow[] | null>(null);
 
   useEffect(() => {
     const refresh = () => { getHealthStatus().then(setStatus); };
@@ -41,6 +44,19 @@ export function HealthConnectCard({ onSynced }: { onSynced?: () => void }) {
     }
   }, [onSynced]);
 
+  const check = async () => {
+    setBusy(true);
+    try {
+      await syncHealth(true);
+      setReport(await getHealthReport());
+      onSynced?.();
+    } catch (e: any) {
+      Alert.alert('Не удалось прочитать Health Connect', e?.message ?? String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   if (!status) return null;
   const connected = status.state === 'connected';
   const text = {
@@ -69,10 +85,28 @@ export function HealthConnectCard({ onSynced }: { onSynced?: () => void }) {
         2. Перед занятием запускай на часах режим тренировки («Силовая») — иначе они меряют пульс раз в несколько минут,
         и к подходам его не привязать.
       </Text>
-      {(status.state === 'disconnected' || (connected && !(status.watch && status.scale))) && (
+      {(status.state === 'disconnected' || (connected && status.partial)) && (
         <TouchableOpacity style={s.btn} onPress={connect} disabled={busy}>
           <Text style={s.btnText}>{connected ? 'Разрешить остальное' : 'Подключить'}</Text>
         </TouchableOpacity>
+      )}
+      {connected && (
+        <TouchableOpacity style={s.btn} onPress={check} disabled={busy}>
+          <Text style={s.btnText}>{busy ? 'Считываю…' : 'Считать с весов и часов'}</Text>
+        </TouchableOpacity>
+      )}
+      {report && (
+        <View style={s.report}>
+          {report.map(r => (
+            <View key={r.label} style={s.reportRow}>
+              <Text style={s.reportLabel}>{r.label}</Text>
+              <Text style={s.reportValue}>{describe(r)}</Text>
+            </View>
+          ))}
+          <Text style={s.hint}>
+            «Нет данных» — приложение часов или весов не записало этот показатель в Health Connect.
+          </Text>
+        </View>
       )}
       {connected && (
         <TouchableOpacity style={s.link} onPress={openHealthSettings}>
@@ -81,6 +115,14 @@ export function HealthConnectCard({ onSynced }: { onSynced?: () => void }) {
       )}
     </View>
   );
+}
+
+function describe(r: HealthReportRow): string {
+  if (!r.granted) return 'не разрешено';
+  if (r.error) return `ошибка: ${r.error}`;
+  if (!r.count || r.last == null) return 'нет данных';
+  const when = new Date(r.last).toLocaleString('ru-RU', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  return `${r.count} шт., последнее ${when}\n${r.sources.join(', ')}`;
 }
 
 const makeStyles = (c: Colors) => StyleSheet.create({
@@ -99,6 +141,10 @@ const makeStyles = (c: Colors) => StyleSheet.create({
   hint: { fontSize: 12, color: c.text3, lineHeight: 17 },
   btn: { backgroundColor: c.accent, borderRadius: 12, padding: 13, alignItems: 'center' },
   btnText: { color: '#fff', fontWeight: '700', fontSize: 15 },
+  report: { gap: 8 },
+  reportRow: { flexDirection: 'row', gap: 10 },
+  reportLabel: { width: 110, fontSize: 13, fontWeight: '700', color: c.text },
+  reportValue: { flex: 1, fontSize: 12, color: c.text2, lineHeight: 17 },
   link: { alignItems: 'center', paddingVertical: 4 },
   linkText: { color: c.accent, fontWeight: '700', fontSize: 13 },
 });

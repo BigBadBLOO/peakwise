@@ -50,13 +50,13 @@ export async function updateMeasurement(id: string, values: BodyValues): Promise
 
 // Замер с весов: состав тела может прийти позже веса, поэтому дополняем пустые поля,
 // но не затираем то, что уже есть (в том числе введённое руками).
-export async function upsertHealthMeasurement(measuredAt: number, values: BodyValues): Promise<void> {
+export async function upsertHealthMeasurement(key: number, measuredAt: number, values: BodyValues): Promise<void> {
   const db = await getDb();
   await db.runAsync(
     `INSERT INTO body_measurements (id, measured_at, source, ${FIELDS.join(', ')})
      VALUES (?, ?, 'health', ${FIELDS.map(() => '?').join(', ')})
      ON CONFLICT(id) DO UPDATE SET ${FIELDS.map(f => `${f} = COALESCE(${f}, excluded.${f})`).join(', ')}`,
-    `health:${measuredAt}`, measuredAt, ...FIELDS.map(f => values[f]),
+    `health:${key}`, measuredAt, ...FIELDS.map(f => values[f]),
   );
 }
 
@@ -71,13 +71,20 @@ export interface ExportedBodyMeasurement {
   [field: string]: number | string;
 }
 
-// Для тренера: по одному замеру в день (последний), только заполненные поля, свежие первыми.
+// Для тренера: по одному замеру в день, только заполненные поля, свежие первыми.
+// Замер с весов важнее ручного; чего в нём нет, берём из других замеров этого дня.
 export async function exportBodyMeasurements(limit = 16): Promise<ExportedBodyMeasurement[]> {
-  const byDate = new Map<string, ExportedBodyMeasurement>();
-  for (const m of await getBodyMeasurements(200)) {
+  const days = new Map<string, BodyMeasurement>();
+  const all = await getBodyMeasurements(200);
+  for (const m of [...all.filter(x => x.source === 'health'), ...all.filter(x => x.source === 'manual')]) {
     const d = new Date(m.measured_at);
     const date = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-    if (byDate.has(date)) continue;
+    const day = days.get(date);
+    if (!day) { days.set(date, { ...m }); continue; }
+    for (const f of FIELDS) day[f] ??= m[f];
+  }
+  const sorted = [...days.entries()].sort(([a], [b]) => b.localeCompare(a)).slice(0, limit);
+  return sorted.map(([date, m]) => {
     const row: ExportedBodyMeasurement = { date };
     if (m.weight != null) row.weight_kg = m.weight;
     if (m.body_fat != null) row.body_fat_percent = m.body_fat;
@@ -88,8 +95,6 @@ export async function exportBodyMeasurements(limit = 16): Promise<ExportedBodyMe
     if (m.bone_mass != null) row.bone_mass_kg = m.bone_mass;
     if (m.visceral_fat != null) row.visceral_fat_level = m.visceral_fat;
     if (m.bmr != null) row.bmr_kcal = m.bmr;
-    byDate.set(date, row);
-    if (byDate.size >= limit) break;
-  }
-  return [...byDate.values()];
+    return row;
+  });
 }

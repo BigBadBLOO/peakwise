@@ -9,6 +9,7 @@ import type { Permission, RecordType, RecordResult } from 'react-native-health-c
 import { getSessionsForHealthSync, getSessionLogs, saveSessionHealth } from '../db/workout';
 import { upsertHealthMeasurement } from '../db/body';
 import { HrSample, computeSetHr, densestSource, summarizeHr } from './heartRate';
+import { Reading, groupWeighIns } from './weighIn';
 
 const WATCH_TYPES = ['HeartRate', 'RestingHeartRate', 'SleepSession'] as const;
 const SCALE_TYPES = [
@@ -25,9 +26,10 @@ export interface HealthStatus {
   state: 'unavailable' | 'needs-update' | 'disconnected' | 'connected';
   watch: boolean;    // разрешён пульс
   scale: boolean;    // разрешён вес
+  partial: boolean;  // разрешено не всё
 }
 
-const OFF: HealthStatus = { state: 'unavailable', watch: false, scale: false };
+const OFF: HealthStatus = { state: 'unavailable', watch: false, scale: false, partial: false };
 
 async function grantedTypes(): Promise<Set<string>> {
   const granted = await getGrantedPermissions();
@@ -37,7 +39,8 @@ async function grantedTypes(): Promise<Set<string>> {
 function toStatus(types: Set<string>): HealthStatus {
   const watch = types.has('HeartRate');
   const scale = types.has('Weight');
-  return { state: watch || scale ? 'connected' : 'disconnected', watch, scale };
+  const partial = [...WATCH_TYPES, ...SCALE_TYPES].some(t => !types.has(t));
+  return { state: watch || scale ? 'connected' : 'disconnected', watch, scale, partial };
 }
 
 export async function getHealthStatus(): Promise<HealthStatus> {
@@ -143,47 +146,85 @@ async function syncWorkouts(types: Set<string>): Promise<void> {
 }
 
 const round1 = (x: number) => Math.round(x * 10) / 10;
-const SAME_WEIGHING = 5 * MIN;
 
 async function syncScale(types: Set<string>): Promise<void> {
-  const to = Date.now();
-  const from = to - HISTORY;
-  const read = <T extends RecordType>(type: T) =>
-    (types.has(type) ? readAll(type, from, to) : Promise.resolve([] as RecordResult<T>[]));
+  const now = Date.now();
+  // Одна недоступная запись не должна мешать остальным
+  const read = async <T extends RecordType>(type: T, value: (r: RecordResult<T>) => number): Promise<Reading[]> => {
+    if (!types.has(type)) return [];
+    try {
+      // До завтра: некоторые приложения путают часовой пояс и пишут время в будущем
+      const records = await readAll(type, now - HISTORY, now + DAY);
+      return records.map(r => ({ t: Date.parse((r as unknown as { time: string }).time), value: value(r) }));
+    } catch (e) {
+      console.warn('health:', type, e);
+      return [];
+    }
+  };
 
-  const weights = (await read('Weight'))
-    .map(r => ({ t: Date.parse(r.time), kg: r.weight.inKilograms }))
-    .sort((a, b) => a.t - b.t);
-  if (!weights.length) return;
-  const [fat, lean, water, bone, bmr] = await Promise.all([
-    read('BodyFat'), read('LeanBodyMass'), read('BodyWaterMass'), read('BoneMass'), read('BasalMetabolicRate'),
+  const [weights, body_fat, lean_mass, water_mass, bone_mass, bmr] = await Promise.all([
+    read('Weight', r => r.weight.inKilograms),
+    read('BodyFat', r => r.percentage),
+    read('LeanBodyMass', r => r.mass.inKilograms),
+    read('BodyWaterMass', r => r.mass.inKilograms),
+    read('BoneMass', r => r.mass.inKilograms),
+    read('BasalMetabolicRate', r => r.basalMetabolicRate.inKilocaloriesPerDay),
   ]);
 
-  // Показатели одного взвешивания приходят отдельными записями — собираем по времени
-  const near = <R extends { time: string }>(list: R[], t: number): R | undefined => list
-    .filter(r => Math.abs(Date.parse(r.time) - t) <= SAME_WEIGHING)
-    .sort((a, b) => Math.abs(Date.parse(a.time) - t) - Math.abs(Date.parse(b.time) - t))[0];
-
-  let last = -Infinity;
-  for (const w of weights) {
-    if (w.t - last <= SAME_WEIGHING) continue;   // повторное взвешивание или копия из другого приложения
-    last = w.t;
-    const waterKg = near(water, w.t)?.mass.inKilograms;
-    const fatPct = near(fat, w.t)?.percentage;
-    const leanKg = near(lean, w.t)?.mass.inKilograms;
-    const boneKg = near(bone, w.t)?.mass.inKilograms;
-    const kcal = near(bmr, w.t)?.basalMetabolicRate.inKilocaloriesPerDay;
-    await upsertHealthMeasurement(w.t, {
-      weight: round1(w.kg),
-      body_fat: fatPct != null ? round1(fatPct) : null,
+  for (const m of groupWeighIns(weights, { body_fat, lean_mass, water_mass, bone_mass, bmr })) {
+    await upsertHealthMeasurement(m.t, Math.min(m.t, now), {
+      weight: m.weight != null ? round1(m.weight) : null,
+      body_fat: m.body_fat != null ? round1(m.body_fat) : null,
       muscle_mass: null,     // в Health Connect нет таких типов — только вручную
       visceral_fat: null,
-      water: waterKg != null ? round1((waterKg / w.kg) * 100) : null,
-      bone_mass: boneKg != null ? round1(boneKg) : null,
-      lean_mass: leanKg != null ? round1(leanKg) : null,
-      bmr: kcal != null ? Math.round(kcal) : null,
+      water: m.water_mass != null && m.weight ? round1((m.water_mass / m.weight) * 100) : null,
+      bone_mass: m.bone_mass != null ? round1(m.bone_mass) : null,
+      lean_mass: m.lean_mass != null ? round1(m.lean_mass) : null,
+      bmr: m.bmr != null ? Math.round(m.bmr) : null,
     });
   }
+}
+
+export interface HealthReportRow {
+  label: string;
+  granted: boolean;
+  count: number;
+  last: number | null;
+  sources: string[];      // пакеты приложений, которые записали данные
+  error: string | null;
+}
+
+const REPORT_TYPES: { type: RecordType; label: string; period: number }[] = [
+  { type: 'Weight', label: 'Вес', period: HISTORY },
+  { type: 'BodyFat', label: 'Жир', period: HISTORY },
+  { type: 'LeanBodyMass', label: 'Без жира', period: HISTORY },
+  { type: 'BodyWaterMass', label: 'Вода', period: HISTORY },
+  { type: 'BoneMass', label: 'Кости', period: HISTORY },
+  { type: 'BasalMetabolicRate', label: 'Базовый обмен', period: HISTORY },
+  { type: 'HeartRate', label: 'Пульс за сутки', period: DAY },
+];
+
+// Что на самом деле лежит в Health Connect — видно, передаёт ли данные приложение часов и весов
+export async function getHealthReport(): Promise<HealthReportRow[]> {
+  const types = await grantedTypes();
+  const now = Date.now();
+  return Promise.all(REPORT_TYPES.map(async ({ type, label, period }) => {
+    const row: HealthReportRow = { label, granted: types.has(type), count: 0, last: null, sources: [], error: null };
+    if (!row.granted) return row;
+    try {
+      const sources = new Set<string>();
+      for (const r of await readAll(type, now - period, now + DAY) as any[]) {
+        const times: string[] = r.samples ? r.samples.map((x: any) => x.time) : [r.time];
+        row.count += times.length;
+        for (const t of times) row.last = Math.max(row.last ?? 0, Date.parse(t));
+        if (sourceOf(r)) sources.add(sourceOf(r));
+      }
+      row.sources = [...sources];
+    } catch (e: any) {
+      row.error = e?.message ?? String(e);
+    }
+    return row;
+  }));
 }
 
 let running: Promise<void> | null = null;
@@ -199,7 +240,7 @@ export function syncHealth(force = false): Promise<void> {
       if (status.state !== 'connected') return;
       const types = await grantedTypes();
       if (status.watch) await syncWorkouts(types).catch(e => console.warn('health: workouts', e));
-      if (status.scale) await syncScale(types).catch(e => console.warn('health: scale', e));
+      if (SCALE_TYPES.some(t => types.has(t))) await syncScale(types).catch(e => console.warn('health: scale', e));
       lastSync = Date.now();
     } catch (e) {
       console.warn('health', e);

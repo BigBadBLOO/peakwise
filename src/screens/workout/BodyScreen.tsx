@@ -78,6 +78,8 @@ export function BodyScreen() {
   return (
     <View style={s.container}>
       <ScrollView contentContainerStyle={[s.content, { paddingBottom: insets.bottom + 90 }]}>
+        <HealthConnectCard onSynced={load} />
+
         {latest && (
           <View style={s.hero}>
             <Text style={s.heroNum}>{latest.weight != null ? `${num(latest.weight)} кг` : '—'}</Text>
@@ -125,14 +127,11 @@ export function BodyScreen() {
           );
         })}
         {list.length > 0 && <Text style={s.footHint}>Нажми на замер, чтобы дополнить, удерживай — чтобы удалить</Text>}
-
-        <View style={{ height: 12 }} />
-        <HealthConnectCard onSynced={load} />
       </ScrollView>
 
       <TouchableOpacity style={[s.fab, { bottom: insets.bottom + 16 }]} onPress={() => open(null)} activeOpacity={0.85}>
-        <Icon name="plus" size={18} color="#fff" strokeWidth={2.5} />
-        <Text style={s.fabText}>Записать замер</Text>
+        <Icon name="plus" size={16} color={colors.mint} strokeWidth={2.5} />
+        <Text style={s.fabText}>Ввести вручную</Text>
       </TouchableOpacity>
 
       <Modal visible={!!edit} transparent animationType="slide" onRequestClose={() => setEdit(null)}>
@@ -203,10 +202,11 @@ const makeStyles = (c: Colors) => StyleSheet.create({
   valueDiff: { fontSize: 12, fontWeight: '600', color: c.text3 },
   footHint: { fontSize: 11, color: c.text4, textAlign: 'center' },
   fab: {
-    position: 'absolute', left: 16, right: 16, backgroundColor: c.mint, borderRadius: 14, padding: 16,
-    flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, elevation: 6,
+    position: 'absolute', right: 16, backgroundColor: c.surface, borderRadius: 14, paddingHorizontal: 16, paddingVertical: 12,
+    borderWidth: 1.5, borderColor: c.mint,
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, elevation: 3,
   },
-  fabText: { color: '#fff', fontWeight: '700', fontSize: 15 },
+  fabText: { color: c.mint, fontWeight: '700', fontSize: 14 },
   overlay: { flex: 1, backgroundColor: c.overlay, justifyContent: 'flex-end' },
   modal: {
     backgroundColor: c.surface, borderTopLeftRadius: 24, borderTopRightRadius: 24, padding: 20, gap: 12,
