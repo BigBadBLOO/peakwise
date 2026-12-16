@@ -6,10 +6,11 @@ import {
   openHealthConnectSettings, SdkAvailabilityStatus, SleepStageType,
 } from 'react-native-health-connect';
 import type { Permission, RecordType, RecordResult } from 'react-native-health-connect';
-import { getSessionsForHealthSync, getSessionLogs, saveSessionHealth } from '../db/workout';
+import { getRecentSessions, getSessionsForHealthSync, getSessionLogs, saveSessionHealth } from '../db/workout';
 import { upsertHealthMeasurement } from '../db/body';
 import { HrSample, computeSetHr, densestSource, summarizeHr } from './heartRate';
 import { Reading, groupWeighIns } from './weighIn';
+import { sleepDuration } from './intervals';
 
 const WATCH_TYPES = ['HeartRate', 'RestingHeartRate', 'SleepSession'] as const;
 const SCALE_TYPES = [
@@ -101,7 +102,9 @@ function groupBySource<R extends { metadata?: { dataOrigin?: string } }, V>(
 }
 
 async function readHeartRate(from: number, to: number): Promise<HrSample[]> {
-  const records = await readAll('HeartRate', from, to);
+  // Часы пишут тренировку одной длинной записью, и начинается она раньше, чем сессия в Peakwise.
+  // Health Connect отбирает записи по их началу, поэтому берём с запасом, а замеры фильтруем сами.
+  const records = await readAll('HeartRate', from - 6 * HOUR, to);
   return densestSource(groupBySource(records, r => r.samples
     .map(x => ({ t: Date.parse(x.time), bpm: x.beatsPerMinute }))
     .filter(x => x.t >= from && x.t <= to)));
@@ -110,14 +113,14 @@ async function readHeartRate(from: number, to: number): Promise<HrSample[]> {
 // Сон за сутки до тренировки, без пробуждений
 async function readSleepMinutes(before: number): Promise<number | null> {
   const records = await readAll('SleepSession', before - DAY, before);
-  const perSource = groupBySource(records, r => {
-    const awake = (r.stages ?? [])
-      .filter(st => st.stage === SleepStageType.AWAKE || st.stage === SleepStageType.OUT_OF_BED)
-      .reduce((sum, st) => sum + Date.parse(st.endTime) - Date.parse(st.startTime), 0);
-    return [Date.parse(r.endTime) - Date.parse(r.startTime) - awake];
-  });
-  const totals = [...perSource.values()].map(list => list.reduce((a, b) => a + b, 0));
-  const best = Math.max(0, ...totals);
+  const span = (x: { startTime: string; endTime: string }) => ({ from: Date.parse(x.startTime), to: Date.parse(x.endTime) });
+  const sources = new Set(records.map(sourceOf));
+  const best = Math.max(0, ...[...sources].map(source => {
+    const own = records.filter(r => sourceOf(r) === source);
+    const awake = own.flatMap(r => r.stages ?? [])
+      .filter(st => st.stage === SleepStageType.AWAKE || st.stage === SleepStageType.OUT_OF_BED);
+    return sleepDuration(own.map(span), awake.map(span));
+  }));
   return best > 0 ? Math.round(best / MIN) : null;
 }
 
@@ -192,6 +195,7 @@ export interface HealthReportRow {
   last: number | null;
   sources: string[];      // пакеты приложений, которые записали данные
   error: string | null;
+  text?: string;          // готовый текст вместо счётчика
 }
 
 const REPORT_TYPES: { type: RecordType; label: string; period: number }[] = [
@@ -208,7 +212,7 @@ const REPORT_TYPES: { type: RecordType; label: string; period: number }[] = [
 export async function getHealthReport(): Promise<HealthReportRow[]> {
   const types = await grantedTypes();
   const now = Date.now();
-  return Promise.all(REPORT_TYPES.map(async ({ type, label, period }) => {
+  const rows = await Promise.all(REPORT_TYPES.map(async ({ type, label, period }) => {
     const row: HealthReportRow = { label, granted: types.has(type), count: 0, last: null, sources: [], error: null };
     if (!row.granted) return row;
     try {
@@ -225,6 +229,19 @@ export async function getHealthReport(): Promise<HealthReportRow[]> {
     }
     return row;
   }));
+
+  // Дошёл ли пульс до подходов
+  const [session] = await getRecentSessions(1);
+  if (session) {
+    const sets = await getSessionLogs(session.id);
+    rows.push({
+      label: 'Последняя тренировка', granted: true, count: 0, last: null, sources: [], error: null,
+      text: session.hr_avg == null
+        ? 'пульса нет'
+        : `пульс ${session.hr_avg}, максимум ${session.hr_max}\nподходов с пульсом: ${sets.filter(x => x.hr_max != null).length} из ${sets.length}`,
+    });
+  }
+  return rows;
 }
 
 let running: Promise<void> | null = null;

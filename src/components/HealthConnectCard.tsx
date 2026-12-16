@@ -118,6 +118,7 @@ export function HealthConnectCard({ onSynced }: { onSynced?: () => void }) {
 }
 
 function describe(r: HealthReportRow): string {
+  if (r.text) return r.text;
   if (!r.granted) return 'не разрешено';
   if (r.error) return `ошибка: ${r.error}`;
   if (!r.count || r.last == null) return 'нет данных';

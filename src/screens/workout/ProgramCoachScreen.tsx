@@ -57,8 +57,9 @@ export function ProgramCoachScreen({ navigation, route }: Props) {
     setThinking(true);
     setError(null);
     try {
-      if (mode === 'adjust' && !dataRef.current) {
-        await syncHealth(true);   // свежий пульс и взвешивания
+      // Перечитываем на каждый вопрос: пульс с часов мог прийти, пока чат был открыт
+      if (mode === 'adjust') {
+        await syncHealth(true);
         dataRef.current = await exportProgramData(programId!);
       }
       const reply = await coachReply(

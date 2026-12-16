@@ -660,6 +660,16 @@ function SessionCompleteScreen({
     const sub = AppState.addEventListener('change', st => { if (st === 'active') syncHr(); });
     return () => sub.remove();
   }, [watch, syncHr]);
+  // …и сами перепроверяем, пока экран открыт и пульса нет
+  const hasHr = session?.hr_avg != null;
+  useEffect(() => {
+    if (!watch || hasHr) return;
+    const timer = setInterval(async () => {
+      await syncHealth(true);
+      setSession(await getSession(sessionId));
+    }, 15000);
+    return () => clearInterval(timer);
+  }, [watch, hasHr, sessionId]);
 
   return (
     <SafeAreaView style={[s.container, { justifyContent: 'center', padding: 24 }]} edges={['top']}>
